@@ -70,6 +70,7 @@ def register_dev_parsers(
             "lldb",
             "cocoapods",
             "swiftbuild",
+            "metal",
             "carthage",
             "xcodegen",
             "tuist",

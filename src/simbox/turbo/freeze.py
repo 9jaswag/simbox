@@ -86,6 +86,7 @@ _VALID_DEV_SETUP_STEPS: frozenset[str] = frozenset(
         "lldb",
         "cocoapods",
         "swiftbuild",
+        "metal",
         "carthage",
         "xcodegen",
         "tuist",

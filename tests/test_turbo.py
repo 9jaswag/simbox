@@ -1407,6 +1407,8 @@ def test_dev_extended_wrappers_and_validation(
     ]
     assert client.dev_setup("toolchain", mode="no-xcode", ipsw="") == "ok"
     assert calls[-1][0][1:] == ["dev", "setup", "toolchain", "--mode", "no-xcode", "--ipsw"]
+    assert client.dev_setup("metal") == "ok"
+    assert calls[-1][0][1:] == ["dev", "setup", "metal"]
 
     # Conflicting dev_setup options rejected
     for bad_kw in (
