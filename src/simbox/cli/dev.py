@@ -79,7 +79,7 @@ def register_dev_parsers(
             "flutter",
             "xcode",
         ),
-        help="Toolchain component to install (default: all).",
+        help="Toolchain component to install (default: all). Metal requires x86sim v0.13.3+.",
     )
     dev_su.add_argument("--mode", choices=("full", "no-xcode"), default=None)
     dev_su.add_argument("--xip", default=None, help="Path to user-supplied Xcode.xip.")

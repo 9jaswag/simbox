@@ -1217,6 +1217,14 @@ def _run_x86sim(
     explicit_extract_env = "APPIMAGE_EXTRACT_AND_RUN" in os.environ or (
         env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
     )
+    # CocoaPods normalizes project paths in Ruby. LC_ALL=C overrides x86sim's
+    # UTF-8 LANG fallback and makes those paths binary strings.
+    if (
+        len(args) >= 2
+        and args[0] == "dev"
+        and args[1] in {"build", "run", "test", "ship", "flutter", "pod"}
+    ):
+        env_overrides = {"LC_ALL": "C.UTF-8", **(env_overrides or {})}
     env = _build_x86sim_env(binary_path, env_overrides)
 
     def _exec_once(run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
