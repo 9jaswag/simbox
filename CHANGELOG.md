@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `simbox dev setup metal` installs the Metal shader compiler and linker through x86sim v0.13.3 or later. Thanks to @tualatrix (#58).
+
+### Fixed
+- Dev builds and `simbox dev pod` now use a UTF-8 locale so CocoaPods can normalize project paths. Thanks to @omarmaarouf18 for diagnosing and testing the Flutter failure (#54).
+
 ## [0.1.1] - 2026-12-11
 
 ### Changed
