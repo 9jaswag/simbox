@@ -698,7 +698,10 @@ class NativeSimulatorClient:
         start_args = ["start", target_selector]
         if clean_wait_slot > 0:
             start_args.extend(["--wait", str(clean_wait_slot)])
-        start_proc = self._run(start_args, timeout=max(60.0, float(clean_wait_slot) + 60.0))
+        start_timeout = min(
+            _MAX_TIMEOUT_SECONDS, max(60.0, float(clean_wait_slot) + clean_home_timeout)
+        )
+        start_proc = self._run(start_args, timeout=start_timeout)
 
         if not wait_home:
             elapsed = time.monotonic() - t0
