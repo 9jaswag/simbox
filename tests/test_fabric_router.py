@@ -1474,3 +1474,365 @@ class TestAppendProvenanceAudit:
         lines = raw.splitlines()
         assert len(lines) == 1
         assert ProvenanceRecord.from_dict(json.loads(lines[0])) == rec
+
+
+class TestSlice4ARoutingInvariants:
+    def test_android_runtime_tokens_match_android_and_stay_isolated_from_ios(self) -> None:
+        assert (
+            runtime_matches("android-35", ("android-35", "android-34"), platform="android") is True
+        )
+        assert runtime_matches("android-api-35", ("android-35",), platform="android") is True
+        assert runtime_matches("Android API 35", ("android-35",), platform="android") is True
+        assert runtime_matches("API 35", ("android-35",), platform="android") is True
+        assert runtime_matches("api-35", ("android-35",), platform="android") is True
+        assert runtime_matches("35", ("android-35",), platform="android") is True
+        assert runtime_matches("35", ("iOS-35",), platform="ios") is False
+        assert runtime_matches("35", ("macos-35",), platform="macos") is False
+        assert runtime_matches("android-35", ("iOS-35",), platform="android") is False
+        assert runtime_matches("android-35", ("android-35",), platform="ios") is False
+        assert runtime_matches("ios-27.2", ("android-27.2",), platform="ios") is False
+
+    def test_required_backends_enforces_hard_eligibility(self) -> None:
+        router = PolicyRouter(PolicyConfig())
+        sim = _make_node(
+            "local-mac-native",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            supported_platforms=("ios",),
+            supported_steps=(StepKind.BOOT,),
+        )
+        req = RouteRequirements(
+            step=StepKind.BOOT,
+            platform="ios",
+            required_backends=(BackendKind.PHYSICAL_IOS,),
+        )
+        with pytest.raises(FabricError, match="physical-ios"):
+            router.select_node([sim], req)
+
+    def test_physical_ios_requires_explicit_placement_for_device_steps(self) -> None:
+        router = PolicyRouter(PolicyConfig())
+        physical = _make_node(
+            "local-physical-ios",
+            backend=BackendKind.PHYSICAL_IOS,
+            provenance=HardwareProvenance.PHYSICAL_DEVICE,
+            supported_platforms=("ios",),
+            supported_steps=(StepKind.BOOT, StepKind.DEV_RUN, StepKind.VERIFY),
+            labels=("local", "physical-ios", "physical-device"),
+        )
+        # Generic iOS BOOT request must NOT accidentally grab a tethered physical iPhone.
+        generic_req = RouteRequirements(step=StepKind.BOOT, platform="ios")
+        with pytest.raises(FabricError, match="explicit physical-device placement"):
+            router.select_node([physical], generic_req)
+
+        # Explicit backend opt-in succeeds.
+        explicit_req = RouteRequirements(
+            step=StepKind.BOOT,
+            platform="ios",
+            required_backends=(BackendKind.PHYSICAL_IOS,),
+        )
+        decision = router.select_node([physical], explicit_req)
+        assert decision.selected_node.node_id == "local-physical-ios"
+
+        # Explicit label opt-in also succeeds.
+        label_req = RouteRequirements(
+            step=StepKind.VERIFY,
+            platform="ios",
+            required_labels=("physical-ios",),
+        )
+        label_decision = router.select_node([physical], label_req)
+        assert label_decision.selected_node.node_id == "local-physical-ios"
+
+    def test_android_minor_api_and_exact_package_selectors(self) -> None:
+        from simbox.fabric.router import normalize_android_api_level, runtime_matches
+
+        # Minor Android API selectors (36.1 / 36.01 / android-36.1) stay distinct from 36.
+        assert normalize_android_api_level("36.1", allow_bare_number=True) == "36.1"
+        assert normalize_android_api_level("36.01", allow_bare_number=True) == "36.1"
+        assert normalize_android_api_level("36.1", allow_bare_number=False) is None
+        assert normalize_android_api_level("android-36.1") == "36.1"
+        assert normalize_android_api_level("Android API 36.1") == "36.1"
+        assert runtime_matches("36.1", ("android-36.1",), platform="android") is True
+        assert runtime_matches("36.01", ("android-36.1",), platform="android") is True
+        assert runtime_matches("036.01", ("android-36.1",), platform="android") is True
+        assert runtime_matches("android-36.1", ("android-36.1",), platform="android") is True
+        assert runtime_matches("36.1", ("android-36",), platform="android") is False
+        assert runtime_matches("36.01", ("android-36",), platform="android") is False
+        assert runtime_matches("36", ("android-36.1",), platform="android") is False
+        # Bare integer and leading-zero minor selectors stay scoped to Android, never iOS.
+        assert runtime_matches("36", ("iOS 36.0",), platform="ios") is False
+        assert runtime_matches("36", ("android-36",), platform="ios") is False
+        assert runtime_matches("27.01", ("iOS 27.1",), platform="ios") is False
+
+        # Exact Android package selectors route only to nodes advertising that exact package.
+        pkg = "system-images;android-35;google_apis;x86_64"
+        assert runtime_matches(pkg, ("android-35", pkg), platform="android") is True
+        assert runtime_matches(pkg, ("android-35",), platform="android") is False
+        assert (
+            runtime_matches(
+                pkg,
+                ("android-35", "system-images;android-35;default;x86_64"),
+                platform="android",
+            )
+            is False
+        )
+
+        # Non-canonical Android tokens (e.g. hyphenated android-36-1) stay exact opaque tokens
+        # on both requested and advertised sides rather than falling into Apple hyphen-to-dot
+        # parsing, while CoreSimulator hyphen-to-dot conversion remains intact.
+        assert parse_runtime_token("android-36-1") == ParsedRuntime(
+            normalized="android-36-1",
+            platform="android",
+            version=None,
+            build=None,
+        )
+        assert runtime_matches("android-36-1", ("android-36.1",), platform="android") is False
+        assert runtime_matches("android-36-1", ("android-36.1",), platform=None) is False
+        assert runtime_matches("android-36.1", ("android-36-1",), platform="android") is False
+        assert runtime_matches("36.1", ("android-36-1",), platform="android") is False
+        assert runtime_matches("android-36-1", ("android-36-1",), platform="android") is True
+        assert runtime_matches("android-36-1", ("android-36-1",), platform="ios") is False
+        assert runtime_matches("android-36.1", ("36.01",), platform="android") is True
+        assert runtime_matches("android-35", ("35",), platform="android") is True
+        assert (
+            runtime_matches(
+                "android-27.2",
+                ("27.2", "iOS 27.2 (24B8117)"),
+                platform="android",
+            )
+            is False
+        )
+        assert (
+            runtime_matches(
+                "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                ("iOS 27.2",),
+                platform="ios",
+            )
+            is True
+        )
+
+    def test_fresh_tart_host_oci_source_routing(self) -> None:
+        from simbox.fabric.router import (
+            extract_tart_source_runtimes,
+            tart_source_satisfies_runtime,
+        )
+
+        fresh_tart = _make_node(
+            "local-mac-tart-vm",
+            backend=BackendKind.MAC_TART_VM,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            supported_platforms=("macos",),
+            supported_runtimes=(
+                "macos",
+                "macos-13",
+                "macos-14",
+                "macos-15",
+                "macos-26",
+                "macos-27",
+            ),
+            supported_steps=(StepKind.BOOT, StepKind.DEV_RUN),
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-26.2-base:stable") == (
+            "macos-26.2",
+            "macos-26",
+        )
+        # Patch versions (e.g. 15.7.1) are captured completely without matching truncated 15.7.
+        assert extract_tart_source_runtimes("registry.example/team/macos-15.7.1-base:stable") == (
+            "macos-15.7.1",
+            "macos-15",
+        )
+        assert tart_source_satisfies_runtime(
+            "registry.example/team/macos-15.7.1-base:stable",
+            "macos-15.7.1",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15.7.1-base:stable",
+            "macos-15.7",
+            fresh_tart.supported_runtimes,
+        )
+        # Namespace segments must not supply the macOS runtime; only the final image segment counts.
+        assert extract_tart_source_runtimes("registry.example/macos-26.2/macos-15-base:stable") == (
+            "macos-15",
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/macos-26.2/macos-15-base:stable",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        # Contradictory tag vs repository basename fails closed; compatible refinement succeeds.
+        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2") == ()
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2.stable")
+            == ()
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2",
+            "macos-15",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2.stable",
+            "macos-15",
+            fresh_tart.supported_runtimes,
+        )
+        # Dot-separated nonnumeric suffix works; truncated numeric prefixes and unreadable
+        # macOS version tags reject the entire source rather than falling back to the basename.
+        assert extract_tart_source_runtimes("registry.example/team/macos-26.2.stable:latest") == (
+            "macos-26.2",
+            "macos-26",
+        )
+        assert extract_tart_source_runtimes(
+            "registry.example/team/macos-base:macos-26.2.stable"
+        ) == (
+            "macos-26.2",
+            "macos-26",
+        )
+        assert extract_tart_source_runtimes(
+            "registry.example/team/macos-26-base:macos-26.2.stable"
+        ) == (
+            "macos-26.2",
+            "macos-26",
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-15.7.1.2.3:latest") == ()
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2.1.2.3")
+            == ()
+        )
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-15.7.1.2.3")
+            == ()
+        )
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-15.7.100") == ()
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-v26.2") == ()
+        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos--26.2") == ()
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26-3") == ()
+        )
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26_3") == ()
+        )
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26.2-3") == ()
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-base:macos-26.3rc1") == ()
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.3rc1") == ()
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-base:macos-26.3.") == ()
+        assert extract_tart_source_runtimes(
+            "registry.example/team/macos-base:macos-26.3.stable"
+        ) == ("macos-26.3", "macos-26")
+        assert extract_tart_source_runtimes("registry.example/team/macos-26.3-base:stable") == (
+            "macos-26.3",
+            "macos-26",
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-base:macos-26.3rc1",
+            "macos-26.3",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-26.2-base:macos-26-3",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        # Generic "macos" selector agrees with Tart ensure when the OCI source has valid
+        # macOS evidence and the host advertises generic "macos", while still rejecting
+        # contradictory or unverified sources and hosts not advertising generic "macos".
+        assert tart_source_satisfies_runtime(
+            "registry.example/team/macos-26.2-base:stable",
+            "macos",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-26.2-base:stable",
+            "macos",
+            ("macos-26",),
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2",
+            "macos",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/custom-image:stable",
+            "macos",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2.1.2.3",
+            "macos-15",
+            fresh_tart.supported_runtimes,
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:tahoe") == ()
+        assert extract_tart_source_runtimes("registry.example/team/macos-26-base:macos-26.2") == (
+            "macos-26.2",
+            "macos-26",
+        )
+        assert tart_source_satisfies_runtime(
+            "registry.example/team/macos-26.2-base:stable",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:stable",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "ghcr.io/cirruslabs/macos-tahoe-base:latest",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        tart_router = PolicyRouter(PolicyConfig())
+        tart_decision = tart_router.select_node(
+            [fresh_tart],
+            RouteRequirements(
+                step=StepKind.BOOT,
+                platform="macos",
+                runtime="macos-26.2",
+                required_backends=(BackendKind.MAC_TART_VM,),
+                source_preset="registry.example/team/macos-26.2-base:stable",
+            ),
+        )
+        assert tart_decision.selected_node.node_id == "local-mac-tart-vm"
+        with pytest.raises(FabricError, match="does not support runtime"):
+            tart_router.select_node(
+                [fresh_tart],
+                RouteRequirements(
+                    step=StepKind.BOOT,
+                    platform="macos",
+                    runtime="macos-26.2",
+                    required_backends=(BackendKind.MAC_TART_VM,),
+                    source_preset="registry.example/team/macos-15-base:stable",
+                ),
+            )
+
+    def test_unknown_memory_scoring_distinct_from_one_gib(self) -> None:
+        # Unknown host memory (memory_gb=0.0) scores 0 bonus points and reports mem=unknown.
+        router = PolicyRouter(PolicyConfig())
+        unknown_mem = _make_node(
+            "a-unknown-mem",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            cpu_cores=4,
+            memory_gb=0.0,
+        )
+        one_gib_mem = _make_node(
+            "b-one-gib",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            cpu_cores=4,
+            memory_gb=1.0,
+        )
+        decision = router.select_node([unknown_mem], RouteRequirements(step=StepKind.BUILD))
+        assert any("mem=unknown" in r for r in decision.reasons)
+        decision_one = router.select_node([one_gib_mem], RouteRequirements(step=StepKind.BUILD))
+        assert any("mem=1.0GB" in r for r in decision_one.reasons)

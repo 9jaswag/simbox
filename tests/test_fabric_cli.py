@@ -73,6 +73,7 @@ class _FakeDriver:
         self._fail_boot = fail_boot
         self._fail_stop = fail_stop
         self.calls: list[tuple[str, str, bool]] = []
+        self._running: set[str] = set()
 
     @property
     def backend(self) -> BackendKind:
@@ -105,7 +106,7 @@ class _FakeDriver:
         )
 
     def list_devices(self) -> list[dict[str, Any]]:
-        return []
+        return [{"name": name, "state": "running", "home": True} for name in sorted(self._running)]
 
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
         self.calls.append(("ensure", spec.name, dry_run))
@@ -131,6 +132,8 @@ class _FakeDriver:
                 device=device_name,
                 detail=f"Simulated boot failure for {device_name}",
             )
+        if not dry_run:
+            self._running.add(device_name)
         return DriverActionResult(
             ok=True,
             backend=self._backend,
@@ -140,7 +143,9 @@ class _FakeDriver:
             detail=f"Booted {device_name} ({preset or 'default'})",
         )
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def stop_device(
+        self, device_name: str, *, allow_ambiguous_cli: bool = True, dry_run: bool = False
+    ) -> DriverActionResult:
         self.calls.append(("stop", device_name, dry_run))
         if self._fail_stop:
             return DriverActionResult(
@@ -151,6 +156,8 @@ class _FakeDriver:
                 device=device_name,
                 detail=f"Simulated stop failure for {device_name}",
             )
+        if not dry_run:
+            self._running.discard(device_name)
         return DriverActionResult(
             ok=True,
             backend=self._backend,

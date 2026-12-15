@@ -85,12 +85,8 @@ jobs:
 
       - name: Check local runner and guest scripts
         run: |
-          if [[ -f scripts/check-local.sh ]]; then
-            bash -n scripts/check-local.sh
-            shellcheck scripts/check-local.sh src/simbox/guest/*.sh
-          else
-            shellcheck src/simbox/guest/*.sh
-          fi
+          bash -n scripts/check-local.sh
+          shellcheck scripts/check-local.sh src/simbox/guest/*.sh
 
   wheel-smoke:
     runs-on: ubuntu-latest

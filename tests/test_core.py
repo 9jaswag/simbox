@@ -776,6 +776,101 @@ class TestCoreSubprocAndHost:
                 max_bytes=64,
             )
 
+    def test_run_bounded_stage_out_distinguishes_pre_launch_from_post_launch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import errno
+        import selectors
+
+        from simbox.core import subproc as core_subproc
+
+        # Invalid max_bytes fails before entering Popen ("pre_launch").
+        stage_bad_bytes: list[str] = []
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            run_bounded(
+                [sys.executable, "-c", "pass"],
+                env={},
+                cwd=None,
+                timeout=5.0,
+                max_bytes=0,
+                stage_out=stage_bad_bytes,
+            )
+        assert stage_bad_bytes == ["pre_launch"]
+
+        # Selector creation failure happens before entering Popen ("pre_launch").
+        stage_selector: list[str] = []
+        real_selector = core_subproc.selectors.DefaultSelector
+        monkeypatch.setattr(
+            core_subproc.selectors,
+            "DefaultSelector",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EMFILE, "selector EMFILE")),
+        )
+        with pytest.raises(OSError, match="selector EMFILE"):
+            run_bounded(
+                [sys.executable, "-c", "pass"],
+                env={},
+                cwd=None,
+                timeout=5.0,
+                max_bytes=64,
+                stage_out=stage_selector,
+            )
+        assert stage_selector == ["pre_launch"]
+        monkeypatch.setattr(core_subproc.selectors, "DefaultSelector", real_selector)
+
+        # Popen raising EMFILE or EIO reports "spawning" so callers can distinguish confirmed
+        # pre-exec/pipe-setup errors from ambiguous post-fork errpipe errors.
+        real_popen = core_subproc.subprocess.Popen
+        for err_no, msg in ((errno.EMFILE, "Too many open files"), (errno.EIO, "errpipe EIO")):
+            stage_spawn: list[str] = []
+            monkeypatch.setattr(
+                core_subproc.subprocess,
+                "Popen",
+                lambda *_a, _e=err_no, _m=msg, **_kw: (_ for _ in ()).throw(OSError(_e, _m)),
+            )
+            with pytest.raises(OSError, match=msg):
+                run_bounded(
+                    [sys.executable, "-c", "pass"],
+                    env={},
+                    cwd=None,
+                    timeout=5.0,
+                    max_bytes=64,
+                    stage_out=stage_spawn,
+                )
+            assert stage_spawn == ["spawning"]
+        monkeypatch.setattr(core_subproc.subprocess, "Popen", real_popen)
+
+        # Post-launch selector.register raising ValueError reports "launched".
+        stage_post_val: list[str] = []
+        monkeypatch.setattr(
+            selectors.DefaultSelector,
+            "register",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("bad fd")),
+        )
+        with pytest.raises(ValueError, match="bad fd"):
+            run_bounded(
+                [sys.executable, "-c", "pass"],
+                env={},
+                cwd=None,
+                timeout=5.0,
+                max_bytes=64,
+                stage_out=stage_post_val,
+            )
+        assert stage_post_val == ["launched"]
+
+        # Normal run reports "launched".
+        monkeypatch.undo()
+        stage_ok: list[str] = []
+        res = run_bounded(
+            [sys.executable, "-c", "print('ok')"],
+            env={},
+            cwd=None,
+            timeout=5.0,
+            max_bytes=64,
+            stage_out=stage_ok,
+        )
+        assert res.returncode == 0
+        assert stage_ok == ["launched"]
+
     def test_c_locale_env_and_run_argv(self) -> None:
         env = c_locale_env()
         assert env["LC_ALL"] == "C"

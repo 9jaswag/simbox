@@ -38,7 +38,13 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
+    call_driver_boot_device,
+    call_driver_stop_device,
+    extract_verified_result_device_path,
+    extract_verified_result_uuid,
+    reconcile_boot_cleanup,
     reconcile_boot_ownership,
+    resolve_boot_evidence,
     sanitize_detail,
     sanitize_json_data,
     validate_driver_bundle_id,
@@ -484,6 +490,7 @@ def _run_verify_on_node(
         )
 
     outcome_run: NodeVerifyRun | None = None
+    verified_boot_uuid: str | None = None
     try:
         # 1. Ensure device
         spec = DeviceSpec(
@@ -504,6 +511,8 @@ def _run_verify_on_node(
             )
             return outcome_run
         created_by_ensure = ens_res.data.get("created") is True
+        ensured_uuid = extract_verified_result_uuid(ens_res)
+        ensured_device_path = extract_verified_result_device_path(ens_res)
 
         # 2. Boot device and reconcile authoritative ownership on normal AND exceptional exits!
         stage = "boot"
@@ -512,20 +521,24 @@ def _run_verify_on_node(
             with contextlib.suppress(AttributeError, TypeError):
                 driver_any.last_boot_transition = None
         try:
-            if isinstance(driver, RemoteMeshDriver):
-                boot_res = driver.boot_device(
-                    plan.device_name, preset=plan.preset, timeout=plan.timeout_seconds
-                )
-            else:
-                boot_res = driver.boot_device(plan.device_name, preset=plan.preset)
+            boot_res = call_driver_boot_device(
+                driver,
+                plan.device_name,
+                preset=plan.preset,
+                timeout=plan.timeout_seconds if isinstance(driver, RemoteMeshDriver) else None,
+                expected_uuid=ensured_uuid,
+                expected_device_path=ensured_device_path,
+            )
         except BaseException as boot_exc:
             (
                 started_by_us,
                 already_booted,
                 boot_uncertain,
                 ownership_unknown,
-            ) = _reconcile_boot_ownership(
+                verified_boot_uuid,
+            ) = reconcile_boot_cleanup(
                 driver,
+                ensure_res=ens_res,
                 boot_res=None,
                 boot_exc=boot_exc,
                 created_by_ensure=created_by_ensure,
@@ -544,17 +557,20 @@ def _run_verify_on_node(
                 return outcome_run
             raise
 
-        (
-            started_by_us,
-            already_booted,
-            boot_uncertain,
-            ownership_unknown,
-        ) = _reconcile_boot_ownership(
+        evidence = resolve_boot_evidence(
             driver,
             boot_res=boot_res,
-            boot_exc=None,
+            ensure_res=ens_res,
             created_by_ensure=created_by_ensure,
+            expected_uuid=ensured_uuid,
         )
+        started_by_us, already_booted, boot_uncertain, ownership_unknown = evidence.ownership
+        verified_boot_uuid = evidence.verified_uuid
+        if evidence.unready:
+            outcome_run = _finish_fail(
+                "infra_error", "The simulator did not reach home.", data=boot_res.data
+            )
+            return outcome_run
 
         if boot_uncertain:
             outcome_run = _finish_fail(
@@ -572,13 +588,20 @@ def _run_verify_on_node(
             )
             return outcome_run
 
+        workload_uuid = verified_boot_uuid or ensured_uuid
+        workload_target = (
+            workload_uuid
+            if manifest.backend is BackendKind.MAC_NATIVE and workload_uuid is not None
+            else plan.device_name
+        )
+
         # 3. Install app artifact (optional when verifying a pre-installed bundle_id)
         if resolved_artifact_id is not None:
             stage = "install"
             if isinstance(driver, RemoteMeshDriver):
                 try:
                     inst_res = driver.install_artifact(
-                        plan.device_name,
+                        workload_target,
                         resolved_artifact_id,
                         store=store,
                         timeout=plan.timeout_seconds,
@@ -622,7 +645,7 @@ def _run_verify_on_node(
                         )
                         return outcome_run
                     inst_res = driver.install_app(
-                        plan.device_name, materialized, timeout=plan.timeout_seconds
+                        workload_target, materialized, timeout=plan.timeout_seconds
                     )
             if not inst_res.ok:
                 uncertain = inst_res.data.get("outcome") == "uncertain"
@@ -638,7 +661,7 @@ def _run_verify_on_node(
         # 4. Launch app
         stage = "launch"
         launch_res = driver.launch_app(
-            plan.device_name,
+            workload_target,
             plan.bundle_id,
             args=plan.launch_args,
             timeout=plan.timeout_seconds,
@@ -661,7 +684,7 @@ def _run_verify_on_node(
         stage = "screenshot"
         with tempfile.TemporaryDirectory(prefix="simbox-verify-shot-") as tmp_shot:
             shot_path = Path(tmp_shot) / f"{run_id}.png"
-            shot_res = driver.screenshot(plan.device_name, shot_path, timeout=plan.timeout_seconds)
+            shot_res = driver.screenshot(workload_target, shot_path, timeout=plan.timeout_seconds)
             if not shot_res.ok:
                 uncertain = shot_res.data.get("outcome") == "uncertain"
                 outcome_run = _finish_fail(
@@ -744,22 +767,38 @@ def _run_verify_on_node(
         elif plan.keep_running:
             cleanup_action = "skipped_keep_running"
         elif started_by_us:
-            try:
-                stop_res = driver.stop_device(plan.device_name)
-                if stop_res.ok:
-                    cleanup_action = "stopped"
-                else:
+            if verified_boot_uuid is None and getattr(driver, "backend", None) in {
+                BackendKind.LINUX_X86SIM,
+                BackendKind.MAC_NATIVE,
+            }:
+                cleanup_action = "skipped_unverified_identity"
+                warnings.append(
+                    f"Skipping cleanup stop for {plan.device_name!r} on {manifest.node_id!r}: "
+                    "boot did not confirm a verified simulator UUID."
+                )
+            else:
+                try:
+                    stop_target = verified_boot_uuid or plan.device_name
+                    stop_res = call_driver_stop_device(
+                        driver,
+                        stop_target,
+                        by_uuid=(verified_boot_uuid is not None),
+                        allow_ambiguous_cli=False,
+                    )
+                    if stop_res.ok:
+                        cleanup_action = "stopped"
+                    else:
+                        cleanup_action = "stop_failed"
+                        warnings.append(
+                            f"Failed stopping device {plan.device_name!r} on {manifest.node_id!r}: "
+                            f"{stop_res.detail}"
+                        )
+                except (SimboxError, OSError, ValueError, RuntimeError) as stop_exc:
                     cleanup_action = "stop_failed"
                     warnings.append(
-                        f"Failed stopping device {plan.device_name!r} on {manifest.node_id!r}: "
-                        f"{stop_res.detail}"
+                        f"Exception stopping device {plan.device_name!r} on {manifest.node_id!r}: "
+                        f"{stop_exc}"
                     )
-            except (SimboxError, OSError, ValueError, RuntimeError) as stop_exc:
-                cleanup_action = "stop_failed"
-                warnings.append(
-                    f"Exception stopping device {plan.device_name!r} on {manifest.node_id!r}: "
-                    f"{stop_exc}"
-                )
         if outcome_run is not None:
             object.__setattr__(outcome_run, "cleanup_action", cleanup_action)
             object.__setattr__(outcome_run, "warnings", tuple(warnings))

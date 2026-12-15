@@ -3,8 +3,9 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: $0 [full | fast | changed | failed | tests/test_NAME.py ...]"
+  echo "Usage: $0 [full | quick | fast | changed | failed | tests/test_NAME.py ...]"
   echo "  full (default) runs static checks and the complete suite with coverage."
+  echo "  quick          runs static checks and fabric interop and warm-pool tests."
   echo "  fast           runs static checks and the complete suite without coverage."
   echo "  changed        runs static checks plus tests impacted by branch/uncommitted changes."
   echo "                 Set SIMBOX_BASE_REF=<ref> to diff a stacked PR against its base branch."
@@ -45,6 +46,10 @@ if (( $# == 1 )); then
   case $1 in
     -h|--help) usage; exit 0 ;;
     full) shift ;;
+    quick)
+      run_mode="focused"
+      set -- tests/test_fabric_interop.py tests/test_fabric_warm_pool.py
+      ;;
     fast)
       run_mode="fast"
       shift

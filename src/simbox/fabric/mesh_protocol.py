@@ -36,6 +36,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    is_uuid_identifier,
     merge_labels,
     sanitize_detail,
     sanitize_json_data,
@@ -44,6 +45,7 @@ from simbox.fabric.protocol import (
     validate_driver_label,
     validate_driver_launch_args,
     validate_driver_preset,
+    validate_worker_device_path,
 )
 
 MESH_PROTOCOL_VERSION = 2
@@ -825,6 +827,11 @@ def _validate_bool_param(value: object, name: str) -> bool:
     return value
 
 
+def validate_mesh_device_path(raw: object, field_name: str = "expected_device_path") -> str:
+    """Validate an absolute worker-side device path without trimming or sender ``~`` expansion."""
+    return validate_worker_device_path(raw, field_name=field_name)
+
+
 def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
     if not isinstance(raw_params, Mapping):
         raise FabricError("Mesh job params must be a JSON object")
@@ -848,24 +855,50 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
         return {"spec": spec.to_dict(), "dry_run": dry_run}
 
     if op == "boot_device":
-        allowed = {"device_name", "preset", "dry_run"}
+        allowed = {"device_name", "preset", "dry_run", "expected_uuid", "expected_device_path"}
         extra = keys - allowed
         if extra or "device_name" not in raw_params:
             raise FabricError(f"Invalid params for 'boot_device': {sorted(keys)}")
         dev = validate_driver_device_name(raw_params["device_name"])
         preset_raw = raw_params.get("preset")
-        preset = validate_driver_preset(preset_raw) if preset_raw is not None else None
+        preset = (
+            validate_driver_preset(preset_raw, allow_oci_ref=True)
+            if preset_raw is not None
+            else None
+        )
         dry_run = _validate_bool_param(raw_params.get("dry_run", False), "dry_run")
-        return {"device_name": dev, "preset": preset, "dry_run": dry_run}
+        out_boot: dict[str, Any] = {"device_name": dev, "preset": preset, "dry_run": dry_run}
+        expected_uuid_raw = raw_params.get("expected_uuid")
+        if "expected_uuid" in raw_params:
+            if not isinstance(expected_uuid_raw, str) or not is_uuid_identifier(
+                expected_uuid_raw.strip()
+            ):
+                raise FabricError(
+                    f"Invalid 'expected_uuid' for 'boot_device': {expected_uuid_raw!r}"
+                )
+            out_boot["expected_uuid"] = expected_uuid_raw.strip().lower()
+        expected_path_raw = raw_params.get("expected_device_path")
+        if "expected_device_path" in raw_params:
+            out_boot["expected_device_path"] = validate_mesh_device_path(
+                expected_path_raw, "expected_device_path"
+            )
+        return out_boot
 
     if op == "stop_device":
-        allowed = {"device_name", "dry_run"}
+        allowed = {"device_name", "dry_run", "by_uuid", "allow_ambiguous_cli"}
         extra = keys - allowed
         if extra or "device_name" not in raw_params:
             raise FabricError(f"Invalid params for 'stop_device': {sorted(keys)}")
         dev = validate_driver_device_name(raw_params["device_name"])
         dry_run = _validate_bool_param(raw_params.get("dry_run", False), "dry_run")
-        return {"device_name": dev, "dry_run": dry_run}
+        out_stop: dict[str, Any] = {"device_name": dev, "dry_run": dry_run}
+        if raw_params.get("by_uuid") is not None:
+            out_stop["by_uuid"] = _validate_bool_param(raw_params["by_uuid"], "by_uuid")
+        if raw_params.get("allow_ambiguous_cli") is not None:
+            out_stop["allow_ambiguous_cli"] = _validate_bool_param(
+                raw_params["allow_ambiguous_cli"], "allow_ambiguous_cli"
+            )
+        return out_stop
 
     if op == "launch_app":
         allowed = {"device_name", "bundle_id", "args"}
@@ -1604,6 +1637,7 @@ __all__ = [
     "validate_join_code",
     "validate_join_ttl",
     "validate_lease_generation",
+    "validate_mesh_device_path",
     "validate_mesh_features",
     "validate_mesh_job_request",
     "validate_mesh_job_result",

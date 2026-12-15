@@ -45,6 +45,7 @@ from simbox.fabric.mesh_protocol import (
     validate_enrollment_id,
     validate_exec_timeout,
     validate_join_ttl,
+    validate_mesh_device_path,
     validate_mesh_features,
     validate_mesh_job_result,
     validate_mesh_labels,
@@ -67,6 +68,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    is_uuid_identifier,
     merge_labels,
     sanitize_detail,
     sanitize_json_data,
@@ -798,6 +800,8 @@ class RemoteMeshClient:
 class RemoteMeshDriver:
     """``SimboxDriver`` implementation proxying operations to a remote mesh worker node."""
 
+    is_remote_mesh_driver: bool = True
+
     def __init__(
         self,
         client: RemoteMeshClient,
@@ -867,8 +871,47 @@ class RemoteMeshDriver:
         merged_data: dict[str, Any] = dict(res.data)
         if extra_data:
             merged_data.update(extra_data)
+        transport_op_id = res.op_id or op_id
+        merged_data.pop("mesh_op_id", None)
+        if action == "boot-device":
+            worker_op_id = merged_data.get("op_id")
+            raw_boot_op = merged_data.get("boot_op_id")
+            observed_ops: set[str] = set()
+            has_empty_op = False
+            has_conflict = merged_data.get("boot_op_id_conflict") is True
+
+            def _check_op(raw_val: object) -> None:
+                nonlocal has_conflict, has_empty_op
+                if raw_val is None:
+                    return
+                if not isinstance(raw_val, str):
+                    has_conflict = True
+                    return
+                if not raw_val:
+                    has_empty_op = True
+                    return
+                observed_ops.add(raw_val)
+
+            if isinstance(raw_boot_op, str):
+                if raw_boot_op:
+                    observed_ops.add(raw_boot_op)
+            elif raw_boot_op is not None:
+                has_conflict = True
+            if "did_transition" in merged_data:
+                _check_op(worker_op_id)
+            for nested_key in ("boot_transition", "boot"):
+                nested_val = merged_data.get(nested_key)
+                if isinstance(nested_val, Mapping):
+                    _check_op(nested_val.get("op_id"))
+            if len(observed_ops) > 1 or (has_empty_op and bool(observed_ops)):
+                has_conflict = True
+            if has_conflict:
+                merged_data["boot_op_id_conflict"] = True
+            else:
+                merged_data.pop("boot_op_id_conflict", None)
+            merged_data["mesh_op_id"] = transport_op_id
         merged_data["outcome"] = res.outcome
-        merged_data["op_id"] = res.op_id or op_id
+        merged_data["op_id"] = transport_op_id
         if res.lease_generation is not None:
             merged_data["lease_generation"] = res.lease_generation
         if res.timings_ms is not None:
@@ -1051,12 +1094,36 @@ class RemoteMeshDriver:
         dry_run: bool = False,
         op_id: str | None = None,
         timeout: float = DEFAULT_MESH_JOB_TIMEOUT_SECONDS,
+        expected_uuid: str | None = None,
+        expected_device_path: Path | str | None = None,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
-        clean_preset = validate_driver_preset(preset) if preset is not None else None
+        clean_preset = (
+            validate_driver_preset(
+                preset,
+                allow_oci_ref=(self._backend is BackendKind.MAC_TART_VM),
+            )
+            if preset is not None
+            else None
+        )
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
         clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        params: dict[str, Any] = {
+            "device_name": clean_name,
+            "preset": clean_preset,
+            "dry_run": dry_run,
+        }
+        if expected_uuid is not None:
+            if not isinstance(expected_uuid, str) or not is_uuid_identifier(expected_uuid.strip()):
+                raise FabricError(
+                    f"Invalid expected_uuid for remote boot_device: {expected_uuid!r}"
+                )
+            params["expected_uuid"] = expected_uuid.strip().lower()
+        if expected_device_path is not None:
+            params["expected_device_path"] = validate_mesh_device_path(
+                expected_device_path, "expected_device_path"
+            )
         effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
         res = self._client.submit_job(
@@ -1065,7 +1132,7 @@ class RemoteMeshDriver:
                 enrollment_id=self._enrollment_id,
                 op="boot_device",
                 op_id=effective_op_id,
-                params={"device_name": clean_name, "preset": clean_preset, "dry_run": dry_run},
+                params=params,
                 timeout_seconds=clean_timeout,
             )
         )
@@ -1078,11 +1145,29 @@ class RemoteMeshDriver:
         )
 
     def stop_device(
-        self, device_name: str, *, dry_run: bool = False, op_id: str | None = None
+        self,
+        device_name: str,
+        *,
+        dry_run: bool = False,
+        by_uuid: bool | None = None,
+        allow_ambiguous_cli: bool | None = None,
+        op_id: str | None = None,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        if by_uuid is not None and not isinstance(by_uuid, bool):
+            raise FabricError(f"by_uuid must be a bool or None, got {type(by_uuid).__name__}")
+        if allow_ambiguous_cli is not None and not isinstance(allow_ambiguous_cli, bool):
+            raise FabricError(
+                "allow_ambiguous_cli must be a bool or None, "
+                f"got {type(allow_ambiguous_cli).__name__}"
+            )
+        params: dict[str, Any] = {"device_name": clean_name, "dry_run": dry_run}
+        if by_uuid is not None:
+            params["by_uuid"] = by_uuid
+        if allow_ambiguous_cli is not None:
+            params["allow_ambiguous_cli"] = allow_ambiguous_cli
         effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
         res = self._client.submit_job(
@@ -1091,7 +1176,7 @@ class RemoteMeshDriver:
                 enrollment_id=self._enrollment_id,
                 op="stop_device",
                 op_id=effective_op_id,
-                params={"device_name": clean_name, "dry_run": dry_run},
+                params=params,
             )
         )
         return self._to_action_result(

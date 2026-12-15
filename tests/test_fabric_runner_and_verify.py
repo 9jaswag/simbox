@@ -125,9 +125,12 @@ class _StubVerifyDriver:
     ) -> None:
         self._manifest = manifest
         self.png_bytes = png_bytes if png_bytes is not None else _solid_png(4, 4, (10, 20, 30, 255))
-        self.boot_data = (
-            dict(boot_data) if boot_data is not None else {"lifecycle_transition": "started"}
-        )
+        if boot_data is not None:
+            self.boot_data = dict(boot_data)
+        else:
+            self.boot_data = {"lifecycle_transition": "started"}
+            if manifest.backend in {BackendKind.LINUX_X86SIM, BackendKind.MAC_NATIVE}:
+                self.boot_data["udid"] = "11111111-aaaa-4bbb-8ccc-111111111111"
         self.boot_ok = boot_ok
         self.boot_exc = boot_exc
         self.boot_transition_on_exc = boot_transition_on_exc
@@ -139,6 +142,7 @@ class _StubVerifyDriver:
         self.launch_detail = launch_detail
         self.shot_exc = shot_exc
         self.calls: list[str] = []
+        self.stop_calls: list[tuple[str, bool | None, bool]] = []
 
     @property
     def node_id(self) -> str:
@@ -188,8 +192,16 @@ class _StubVerifyDriver:
             data=dict(self.boot_data),
         )
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def stop_device(
+        self,
+        device_name: str,
+        *,
+        by_uuid: bool | None = None,
+        allow_ambiguous_cli: bool = True,
+        dry_run: bool = False,
+    ) -> DriverActionResult:
         self.calls.append("stop")
+        self.stop_calls.append((device_name, by_uuid, allow_ambiguous_cli))
         return DriverActionResult(
             ok=True,
             backend=self.backend,
@@ -596,7 +608,11 @@ class TestDifferentialVerifyAndReplay:
         d_partial = _StubVerifyDriver(
             n2,
             boot_ok=False,
-            boot_data={"partial_boot": True, "lifecycle_transition": "partial_boot"},
+            boot_data={
+                "partial_boot": True,
+                "lifecycle_transition": "partial_boot",
+                "udid": "22222222-aaaa-4bbb-8ccc-222222222222",
+            },
         )
         res_infra = run_differential_verify(
             paths,
@@ -910,7 +926,11 @@ class TestWorkflowCliAndLazyImports:
         d_boot_ki = _StubVerifyDriver(
             n1,
             boot_exc=KeyboardInterrupt(),
-            boot_transition_on_exc={"did_transition": True, "prior_state": "stopped"},
+            boot_transition_on_exc={
+                "did_transition": True,
+                "prior_state": "stopped",
+                "udid": "11111111-aaaa-4bbb-8ccc-111111111111",
+            },
         )
         with pytest.raises(KeyboardInterrupt):
             run_differential_verify(
@@ -1269,7 +1289,11 @@ class TestWorkflowCliAndLazyImports:
                 self, device_name: str, *, preset: str | None = None, dry_run: bool = False
             ) -> DriverActionResult:
                 self.calls.append("boot")
-                self.last_boot_transition = {"did_transition": True, "prior_state": "stopped"}
+                self.last_boot_transition = {
+                    "did_transition": True,
+                    "prior_state": "stopped",
+                    "udid": "11111111-aaaa-4bbb-8ccc-111111111111",
+                }
                 return DriverActionResult(
                     ok=False,
                     backend=self.backend,
@@ -1591,3 +1615,617 @@ class TestWorkflowCliAndLazyImports:
         assert (
             res_explicit.trace_error is not None and "directory" in res_explicit.trace_error.lower()
         )
+
+    def test_round67_verify_cleanup_forwards_uuid_and_disables_ambiguous_cli(
+        self, tmp_path: Path
+    ) -> None:
+        """CR R67 T19: Differential verify cleanup passes the verified boot UUID with
+        by_uuid=True and allow_ambiguous_cli=False to stop_device."""
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        udid = "11111111-aaaa-4bbb-8ccc-111111111111"
+        png = encode_rgba8_png(2, 2, bytes([20, 120, 220, 255] * 4))
+        n_mac = _manifest(
+            "mac-1",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+        )
+        n_lin = _manifest(
+            "linux-1",
+            backend=BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+            host_os="linux",
+        )
+        drv_mac = _StubVerifyDriver(n_mac, png_bytes=png)
+        drv_lin = _StubVerifyDriver(
+            n_lin,
+            png_bytes=png,
+            boot_data={"lifecycle_transition": "started", "udid": udid},
+        )
+        res = run_differential_verify(
+            paths,
+            VerifyPlan(
+                device_name="phone",
+                bundle_id="com.ex.app",
+                target_node_ids=("mac-1", "linux-1"),
+            ),
+            executors={"mac-1": drv_mac, "linux-1": drv_lin},
+            nodes=[n_mac, n_lin],
+        )
+        assert res.ok is True
+        assert drv_lin.stop_calls == [(udid, True, False)]
+
+
+@pytest.mark.parametrize("source", ["inventory", "folder", "created", "uninitialized", "rewritten"])
+@pytest.mark.parametrize("replacement", [True, False])
+def test_round69_verify_pins_ensured_uuid_and_device_path_before_boot(
+    tmp_path: Path, source: str, replacement: bool
+) -> None:
+    """Ensure-to-boot pinning: _run_verify_on_node forwards expected_uuid and expected_device_path
+    from ensure_device to LinuxX86SimDriver.boot_device, refusing replacements before start."""
+    from unittest.mock import Mock
+
+    from simbox.fabric import verify as verify_mod
+    from simbox.fabric.artifacts import ArtifactStore
+    from simbox.fabric.drivers import LinuxX86SimDriver
+    from simbox.fabric.models import NodeCapabilityManifest
+    from simbox.native.client import NativeSimulatorClient
+    from simbox.native.models import X86SimDevice
+
+    udid_a = "aaaaaaaa-1111-2222-3333-444444444444"
+    udid_b = "bbbbbbbb-1111-2222-3333-444444444444"
+    paths = SimboxPaths(home=tmp_path / "home")
+
+    def _dev(uid: str) -> X86SimDevice:
+        folder = tmp_path / f"device-a64-{uid[0]}"
+        folder.mkdir()
+        (folder / "data").mkdir()
+        (folder / "sim.env").write_text(f"SIMULATOR_UDID={uid}\n", encoding="utf-8")
+        return X86SimDevice(
+            id=uid if source == "inventory" else folder.name,
+            name="phone",
+            model="iPhone 17 Pro",
+            os_version="iOS 27.2",
+            installed=True,
+            state="Stopped",
+            home=False,
+            responsive=None,
+            hung=False,
+            memory_mb=0,
+            gpu_memory_mb=0,
+            cpu_pct=0,
+            processes=0,
+            uptime_ms=0,
+            path=str(folder),
+        )
+
+    dev_a, dev_b = _dev(udid_a), _dev(udid_b)
+    if source == "uninitialized":
+        (Path(dev_a.path) / "sim.env").unlink()
+    client = Mock(spec=NativeSimulatorClient)
+    client.create_device.return_value = {"name": "phone", "path": dev_a.path}
+
+    def _inv() -> list[X86SimDevice]:
+        if client.list_devices.call_count == 1:
+            return [] if source in {"created", "uninitialized"} else [dev_a]
+        if source == "rewritten" and replacement:
+            (Path(dev_a.path) / "sim.env").write_text(
+                f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+            )
+            return [dev_a]
+        return [dev_b if replacement else dev_a]
+
+    client.list_devices.side_effect = _inv
+    client.start_device.side_effect = FabricError("start boundary")
+    turbo = Mock(spec=["list_frozen_devices"])
+    turbo.list_frozen_devices.return_value = []
+    driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+    manifest = Mock(
+        spec=NodeCapabilityManifest,
+        backend=driver.backend,
+        node_id=driver.node_id,
+        provenance=driver.provenance,
+    )
+    run = verify_mod._run_verify_on_node(
+        driver,
+        manifest,
+        plan=VerifyPlan("phone", "com.example.test", keep_running=True),
+        store=ArtifactStore(paths),
+        resolved_artifact_id=None,
+        run_id="r69-bind",
+    )
+    assert not run.ok and run.stage == "boot"
+    assert client.start_device.call_count == (0 if replacement else 1)
+    if not replacement:
+        kwargs = client.start_device.call_args.kwargs
+        assert kwargs["device_path"] == Path(dev_a.path)
+        assert kwargs.get("expected_uuid") == (None if source == "uninitialized" else udid_a)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stable",
+        "rotate",
+        "foreign",
+        "embedded_foreign",
+        "current_udid_control",
+        "missing_uuid",
+        "did_transition_false",
+        "cleanup_succeeded",
+        "uuid_conflict",
+        "matching_last",
+        "stale_last",
+    ],
+)
+def test_round70_verify_op_scoped_transition_ledger_and_conflict_vetoes(
+    tmp_path: Path, case: str
+) -> None:
+    """R70/R71 PRRT_kwDOWLcHvc7EGyJo & PRRT_kwDOWLcHvc7EHzp6: verify reads boot transition once
+    for the current op_id, rejects foreign/embedded op_id and UUID conflicts even when the current
+    boot result has UUID A, preserves cleanup vetoes, and never falls back to plain-name stop."""
+    from simbox.fabric import verify as verify_mod
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    manifest = _manifest(
+        "worker", backend=BackendKind.LINUX_X86SIM, provenance=HardwareProvenance.LINUX_EMULATED
+    )
+    reads: list[str] = []
+
+    class _LedgerDriver(_StubVerifyDriver):
+        def get_boot_transition(self, op_id: str) -> dict[str, Any] | None:
+            reads.append(op_id)
+            if case in {
+                "matching_last",
+                "stale_last",
+                "missing_uuid",
+                "embedded_foreign",
+                "current_udid_control",
+            }:
+                return None
+            uid = udid_b if case == "rotate" and len(reads) > 1 else udid_a
+            return {
+                "op_id": "other-op" if case == "foreign" else op_id,
+                "udid": uid,
+                "did_transition": True,
+            }
+
+        def boot_device(
+            self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+        ) -> DriverActionResult:
+            if case == "missing_uuid":
+                self.last_boot_transition = {"op_id": "current", "did_transition": True}
+            else:
+                self.last_boot_transition = {
+                    "op_id": "current" if case == "matching_last" else "other-op",
+                    "udid": udid_a,
+                    "did_transition": True,
+                }
+            return super().boot_device(device_name, preset=preset, dry_run=dry_run)
+
+    data: dict[str, Any] = {
+        "boot_op_id": "current",
+        "lifecycle_transition": "started",
+        "did_transition": case != "did_transition_false",
+    }
+    if case in {"foreign", "embedded_foreign", "current_udid_control"}:
+        data["udid"] = udid_a
+    if case == "embedded_foreign":
+        data["boot_transition"] = {"op_id": "other-op", "udid": udid_a, "did_transition": True}
+    if case == "cleanup_succeeded":
+        data["cleanup_succeeded"] = True
+    if case == "uuid_conflict":
+        data["device_uuid"] = udid_b
+
+    drv = _LedgerDriver(manifest, boot_data=data)
+    verify_mod._run_verify_on_node(
+        drv,
+        manifest,
+        plan=VerifyPlan("phone", "com.ex.app"),
+        store=ArtifactStore(SimboxPaths(home=tmp_path / "box")),
+        resolved_artifact_id=None,
+        run_id="r70-ledger",
+    )
+    if case in {"stable", "rotate"}:
+        assert reads == ["current"]
+    else:
+        assert len(reads) <= 1
+    assert drv.stop_calls == (
+        [(udid_a, True, False)]
+        if case in {"stable", "rotate", "matching_last", "current_udid_control"}
+        else []
+    )
+
+
+def test_round71_boot_pin_never_dropped_and_mac_native_honors_expected_uuid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR R71 PRRT_kwDOWLcHvc7EHzpQ: call_driver_boot_device refuses dropping expected_uuid or
+    expected_device_path on any driver lacking support, while MacNativeDriver enforces expected_uuid
+    via exact-UDID selection without booting a replacement simulator."""
+    import subprocess
+
+    from simbox.fabric.drivers.mac_native import MacNativeDriver
+    from simbox.fabric.protocol import call_driver_boot_device
+
+    udid_a = "11111111-AAAA-4BBB-8CCC-111111111111"
+    udid_b = "22222222-AAAA-4BBB-8CCC-222222222222"
+
+    class _NoPinMacDriver:
+        backend = BackendKind.MAC_NATIVE
+        calls: list[str]
+
+        def __init__(self) -> None:
+            self.calls = []
+
+        def boot_device(
+            self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+        ) -> DriverActionResult:
+            del preset, dry_run
+            self.calls.append(device_name)
+            return DriverActionResult(
+                ok=True, backend=self.backend, node_id="mac", action="boot-device"
+            )
+
+    no_pin = _NoPinMacDriver()
+    with pytest.raises(FabricError, match="cannot enforce 'expected_uuid'"):
+        call_driver_boot_device(no_pin, "phone", expected_uuid=udid_a)
+    with pytest.raises(FabricError, match="cannot enforce 'expected_device_path'"):
+        call_driver_boot_device(no_pin, "phone", expected_device_path="/tmp/device-a64-phone")
+    assert no_pin.calls == []
+    assert call_driver_boot_device(no_pin, "phone").ok is True
+    assert no_pin.calls == ["phone"]
+
+    # MacNativeDriver resolves by exact expected_uuid even if name 'phone' now belongs to B.
+    mac_drv = MacNativeDriver(node_id="mac-pin")
+    monkeypatch.setattr(mac_drv, "_require_binary", lambda name, **_kw: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        mac_drv,
+        "list_devices",
+        lambda: [
+            {"name": "old-phone", "udid": udid_a, "state": "Shutdown", "isAvailable": True},
+            {"name": "phone", "udid": udid_b, "state": "Shutdown", "isAvailable": True},
+        ],
+    )
+    simctl_cmds: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        simctl_cmds.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mac_drv, "_run_tool", _fake_run)
+    monkeypatch.setattr("simbox.fabric.drivers.mac_native.run_bounded", _fake_run)
+    res = call_driver_boot_device(mac_drv, "phone", expected_uuid=udid_a)
+    assert res.ok is True
+    assert any(cmd[-2:] == ["boot", udid_a] for cmd in simctl_cmds)
+    assert not any(udid_b in cmd for cmd in simctl_cmds)
+    # Missing pinned UUID must fail without creating a simulator even when preset is supplied.
+    with pytest.raises(FabricError, match="Pinned macOS simulator"):
+        call_driver_boot_device(
+            mac_drv,
+            "phone",
+            preset="iPhone 16 Pro",
+            expected_uuid="33333333-AAAA-4BBB-8CCC-333333333333",
+        )
+    assert not any("create" in cmd for cmd in simctl_cmds)
+
+
+def test_round72_non_x86sim_kwargs_boot_refused_and_mac_stop_selector_guards() -> None:
+    """CR R72 PRRT_kwDOWLcHvc7EIoGD & PRRT_kwDOWLcHvc7EIoF0:
+    - call_driver_boot_device only forwards pins through **kwargs for LINUX_X86SIM drivers;
+      other backends must declare expected_uuid / expected_device_path explicitly.
+    - call_driver_stop_device rejects MAC_NATIVE stops with by_uuid=True on a non-UUID name
+      or by_uuid=False on a UUID-shaped name while keeping valid UUID and unqualified stops."""
+    from simbox.fabric.protocol import call_driver_boot_device, call_driver_stop_device
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+
+    class _KwargsMacDriver:
+        backend = BackendKind.MAC_NATIVE
+
+        def __init__(self) -> None:
+            self.boot_calls: list[tuple[str, dict[str, Any]]] = []
+            self.stop_calls: list[str] = []
+
+        def boot_device(self, device_name: str, **kwargs: Any) -> DriverActionResult:
+            self.boot_calls.append((device_name, dict(kwargs)))
+            return DriverActionResult(
+                ok=True, backend=self.backend, node_id="mac", action="boot-device"
+            )
+
+        def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            del dry_run
+            self.stop_calls.append(device_name)
+            return DriverActionResult(
+                ok=True, backend=self.backend, node_id="mac", action="stop-device"
+            )
+
+    mac = _KwargsMacDriver()
+    with pytest.raises(FabricError, match="cannot enforce 'expected_uuid'"):
+        call_driver_boot_device(mac, "phone", expected_uuid=udid_a)
+    with pytest.raises(FabricError, match="cannot enforce 'expected_device_path'"):
+        call_driver_boot_device(mac, "phone", expected_device_path="/tmp/device-a64-phone")
+    assert mac.boot_calls == []
+    assert call_driver_boot_device(mac, "phone").ok is True
+    assert len(mac.boot_calls) == 1
+
+    # Mac stop selector guards
+    with pytest.raises(FabricError, match="by_uuid=True"):
+        call_driver_stop_device(mac, "phone", by_uuid=True)
+    with pytest.raises(FabricError, match="UUID-shaped"):
+        call_driver_stop_device(mac, udid_a, by_uuid=False)
+    assert mac.stop_calls == []
+    assert call_driver_stop_device(mac, udid_a, by_uuid=True).ok is True
+    assert call_driver_stop_device(mac, "phone", by_uuid=False).ok is True
+    assert call_driver_stop_device(mac, "phone").ok is True
+    assert mac.stop_calls == [udid_a, "phone", "phone"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stale",
+        "unscoped",
+        "matching",
+        "conflict",
+        "ensure-conflict",
+        "disagree",
+        "cleaned",
+        "getter",
+        "foreign",
+        "denied",
+        "getter-cleaned",
+    ],
+)
+@pytest.mark.parametrize("backend", [BackendKind.LINUX_X86SIM, BackendKind.MAC_NATIVE])
+def test_verify_cleanup_requires_a_uuid_for_this_operation(
+    tmp_path: Path, case: str, backend: BackendKind
+) -> None:
+    from dataclasses import replace
+
+    from simbox.fabric import verify
+
+    uid = "11111111-aaaa-4bbb-8ccc-111111111111"
+    other = "22222222-aaaa-4bbb-8ccc-222222222222"
+    linux = backend is BackendKind.LINUX_X86SIM
+    manifest = _manifest(
+        "node",
+        backend=backend,
+        provenance=HardwareProvenance.LINUX_EMULATED
+        if linux
+        else HardwareProvenance.APPLE_HARDWARE,
+        host_os="linux" if linux else "darwin",
+    )
+
+    reads: list[str] = []
+
+    class Driver(_StubVerifyDriver):
+        def get_boot_transition(self, op: str) -> dict[str, object] | None:
+            reads.append(op)
+            if case not in ("getter", "foreign", "denied", "getter-cleaned"):
+                return None
+            return {
+                "op_id": "old" if case == "foreign" else op,
+                "did_transition": True,
+                "udid": uid if len(reads) == 1 else other,
+            }
+
+        def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
+            result = super().ensure_device(spec)
+            return replace(
+                result,
+                data={"udid": uid, "device_uuid": other if case == "ensure-conflict" else uid},
+            )
+
+        def boot_device(
+            self,
+            device_name: str,
+            *,
+            preset: str | None = None,
+            dry_run: bool = False,
+            expected_uuid: str | None = None,
+        ) -> DriverActionResult:
+            result = super().boot_device(device_name)
+            self.last_boot_transition = {"did_transition": True, "udid": uid}
+            if case != "unscoped":
+                self.last_boot_transition["op_id"] = "old" if case == "stale" else "current"
+            data: dict[str, Any] = {"lifecycle_transition": "started", "boot_op_id": "current"}
+            data["did_transition"] = case != "denied"
+            if case == "disagree":
+                self.last_boot_transition["did_transition"] = False
+            if case in ("cleaned", "getter-cleaned"):
+                data["cleanup_succeeded"] = True
+            if case == "conflict":
+                data["udid"] = other
+            return replace(result, data=data)
+
+    driver = Driver(manifest)
+    run = verify._run_verify_on_node(
+        driver,
+        manifest,
+        plan=VerifyPlan(uid, "com.ex.app"),
+        store=ArtifactStore(SimboxPaths(home=tmp_path / "box")),
+        resolved_artifact_id=None,
+        run_id="r",
+    )
+    assert reads == ([] if case == "ensure-conflict" else ["current"])
+    if case in ("matching", "getter"):
+        assert driver.stop_calls == [(uid, True, False)]
+    else:
+        assert not driver.stop_calls
+        if case == "ensure-conflict":
+            assert "boot" not in driver.calls
+        if case in ("stale", "unscoped"):
+            assert run.cleanup_action == "skipped_unverified_identity"
+            assert any("verified simulator UUID" in warning for warning in run.warnings)
+
+
+@pytest.mark.parametrize("mode", ["timeout", "busy"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_round90_probe_early_exit_does_not_read_driver_properties(
+    monkeypatch: pytest.MonkeyPatch, mode: str, cached: bool
+) -> None:
+    """CR R90 PRRT_kwDOWLcHvc7EPNzJ: Expired-deadline and busy early-exit responses in
+    probe_driver_defensively never read blocking driver.node_id or driver.provenance properties."""
+    import time
+
+    from simbox.fabric import protocol as proto_mod
+    from simbox.fabric.protocol import probe_driver_defensively
+
+    reads: list[str] = []
+
+    class _PropertyDriver:
+        backend = BackendKind.LINUX_X86SIM
+
+        @property
+        def node_id(self) -> str:
+            reads.append("node_id")
+            return "blocking-node"
+
+        @property
+        def provenance(self) -> HardwareProvenance:
+            reads.append("provenance")
+            return HardwareProvenance.LINUX_EMULATED
+
+        def probe_capabilities(self) -> NodeCapabilityManifest:
+            raise AssertionError("probe_capabilities must not be invoked on early exit")
+
+    drv = _PropertyDriver()
+    if mode == "busy":
+        monkeypatch.setattr(proto_mod, "_claim_driver_probe", lambda _key: (False, False))
+
+    manifest = probe_driver_defensively(
+        drv,  # type: ignore[arg-type]
+        backend=BackendKind.LINUX_X86SIM,
+        deadline=(time.monotonic() - 1.0) if mode == "timeout" else None,
+        fallback_node_id="cached-node" if cached else None,
+        fallback_provenance=HardwareProvenance.APPLE_HARDWARE if cached else None,
+    )
+    assert reads == []
+    assert manifest.status is NodeStatus.OFFLINE
+    if cached:
+        assert manifest.node_id == "cached-node"
+        assert manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+    else:
+        assert manifest.node_id == f"local-{BackendKind.LINUX_X86SIM.value}"
+        assert manifest.provenance is HardwareProvenance.LINUX_EMULATED
+
+
+def test_round90_mesh_worker_and_stop_wrapper_refuse_unenforceable_x86sim_by_uuid(
+    tmp_path: Path,
+) -> None:
+    """Stop85 worker boundary: call_driver_stop_device and execute_mesh_job refuse by_uuid=True
+    (and by_uuid=False on UUID-shaped targets) when a LINUX_X86SIM driver accepts
+    allow_ambiguous_cli but lacks by_uuid support."""
+    from simbox.deploy.mesh_worker import execute_mesh_job
+    from simbox.fabric.mesh_protocol import MeshJobRequest
+    from simbox.fabric.protocol import call_driver_stop_device
+
+    udid_a = "aaaaaaaa-1111-4222-8333-444444444444"
+    calls: list[tuple[str, bool]] = []
+
+    class _LegacyStopX86Driver:
+        backend = BackendKind.LINUX_X86SIM
+
+        def stop_device(
+            self,
+            device_name: str,
+            *,
+            dry_run: bool = False,
+            allow_ambiguous_cli: bool = True,
+        ) -> DriverActionResult:
+            del dry_run
+            calls.append((device_name, allow_ambiguous_cli))
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id="worker",
+                action="stop-device",
+                device=device_name,
+            )
+
+    drv = _LegacyStopX86Driver()
+    req = MeshJobRequest(
+        node_id="worker",
+        op="stop_device",
+        params={"device_name": udid_a, "by_uuid": True, "allow_ambiguous_cli": False},
+    )
+    res = execute_mesh_job(drv, req, node_id="worker", work_dir=tmp_path)  # type: ignore[arg-type]
+    assert res.ok is False
+    assert "by_uuid" in res.detail
+    assert calls == []
+
+    with pytest.raises(FabricError, match="by_uuid=True"):
+        call_driver_stop_device(drv, udid_a, by_uuid=True, allow_ambiguous_cli=False)
+    with pytest.raises(FabricError, match="by_uuid=False"):
+        call_driver_stop_device(drv, udid_a, by_uuid=False, allow_ambiguous_cli=False)
+    assert calls == []
+    # Display-name stop with by_uuid=False on a non-UUID name remains allowed when
+    # allow_ambiguous_cli is enforced.
+    assert call_driver_stop_device(drv, "phone", by_uuid=False, allow_ambiguous_cli=False).ok
+    assert calls == [("phone", False)]
+
+
+@pytest.mark.parametrize("transport", ["direct", "remote"])
+@pytest.mark.parametrize("scope", ["agree", "foreign", "omitted"])
+@pytest.mark.parametrize("embedded", [True, False])
+def test_round90_remote_mesh_boot_distinguishes_job_op_id_from_worker_inline_op_id(
+    transport: str, scope: str, embedded: bool
+) -> None:
+    """Mesh-op87 adapter boundary: RemoteMeshDriver._to_action_result validates worker inline
+    and nested boot transition op_ids BEFORE overwriting public data['op_id'] with the transport
+    job ID, preserves public data['op_id'] for delivery recovery, allows valid remote boots to
+    retain ownership, and never trusts an arbitrary outcome field as proof of remote origin."""
+    from unittest.mock import Mock
+
+    from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
+    from simbox.fabric.mesh_protocol import MeshJobResult
+    from simbox.fabric.protocol import reconcile_boot_cleanup
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    data: dict[str, Any] = {
+        "udid": udid_a,
+        "boot_op_id": "boot-id",
+        "did_transition": True,
+        "outcome": "completed",
+    }
+    if scope != "omitted":
+        data["op_id"] = "other-id" if scope == "foreign" else "boot-id"
+    if embedded:
+        data["boot_transition"] = {"op_id": "boot-id", "udid": udid_a, "did_transition": True}
+
+    if transport == "remote":
+        client = Mock(spec=RemoteMeshClient)
+        driver: Any = RemoteMeshDriver(
+            client,
+            node_id="worker",
+            backend=BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+        )
+        client.submit_job.return_value = MeshJobResult.from_dict(
+            "boot_device",
+            MeshJobResult(ok=True, op="boot_device", data=data, outcome="completed").to_dict(),
+        )
+        result = driver.boot_device("phone")
+        assert result.data["op_id"] == client.submit_job.call_args.args[0].op_id
+    else:
+        driver = Mock(spec=[])
+        result = DriverActionResult(
+            ok=True,
+            backend=BackendKind.LINUX_X86SIM,
+            action="boot-device",
+            node_id="worker",
+            data=data,
+        )
+
+    owned, _, uncertain, _, uid = reconcile_boot_cleanup(
+        driver,
+        boot_res=result,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    if scope == "foreign":
+        assert (owned, uncertain, uid) == (False, True, None)
+    else:
+        assert (owned, uncertain, uid) == (True, False, udid_a)
