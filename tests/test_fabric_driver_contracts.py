@@ -20,13 +20,18 @@ from simbox.fabric.drivers import linux_kvm_vm as kvm
 from simbox.fabric.drivers import linux_x86sim as native
 from simbox.fabric.models import (
     BackendKind,
+    DriverActionResult,
     HardwareProvenance,
     NodeCapabilityManifest,
     NodeStatus,
     RouteRequirements,
     StepKind,
 )
-from simbox.fabric.protocol import DriverRegistry
+from simbox.fabric.protocol import (
+    DriverRegistry,
+    reconcile_boot_ownership,
+    resolve_boot_transition_record,
+)
 from simbox.fabric.router import PolicyRouter
 from simbox.fabric.spec import parse_project_spec_toml
 from simbox.fabric.topology import apply_topology
@@ -569,3 +574,752 @@ def test_route_arch_remains_host_cpu_filter() -> None:
     )
     assert x64_res["matched"] is True
     assert arm_res["matched"] is False
+
+
+class _ConcurrentTransitionFakeDriver:
+    node_id = "local-mac-tart-vm"
+    backend = BackendKind.MAC_TART_VM
+    provenance = HardwareProvenance.APPLE_HARDWARE
+
+    def __init__(
+        self,
+        *,
+        records: dict[str, dict[str, object]] | None = None,
+        last_boot_transition: dict[str, object] | None = None,
+    ) -> None:
+        self._records = dict(records or {})
+        self.last_boot_transition = last_boot_transition
+
+    def get_boot_transition(self, op_id: str | None = None) -> dict[str, object] | None:
+        if op_id is None:
+            return (
+                dict(self.last_boot_transition) if self.last_boot_transition is not None else None
+            )
+        rec = self._records.get(op_id)
+        return dict(rec) if rec is not None else None
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("embedded_a_over_shared_b", (True, False, False, False)),
+        ("embedded_b_over_shared_a", (False, True, False, False)),
+        ("op_id_lookup_a_over_shared_b", (True, False, False, False)),
+        ("evicted_op_id_uses_result_not_shared_b", (True, False, False, False)),
+        ("inline_did_transition_beats_stale_shared", (True, False, False, False)),
+        ("scoped_exc_embedded_beats_shared_b", (True, False, False, False)),
+        ("scoped_exc_op_id_lookup_beats_shared_b", (True, False, False, False)),
+        ("scoped_exc_evicted_op_id_never_borrows_shared_b", (False, False, True, False)),
+        ("legacy_shared_cleanup_wins_over_partial_res", (False, False, False, False)),
+        ("legacy_shared_wins_for_untagged_exc", (True, False, False, False)),
+    ],
+)
+def test_reconcile_boot_ownership_prefers_operation_scoped_evidence(
+    case: str,
+    expected: tuple[bool, bool, bool, bool],
+) -> None:
+    """PR #66 R2 outside-the-diff fix: concurrent boots never borrow another op's ledger."""
+    rec_a: dict[str, object] = {
+        "op_id": "op-a",
+        "device": "vm-a",
+        "prior_state": "stopped",
+        "did_transition": True,
+        "attempted": True,
+        "cleanup_succeeded": False,
+    }
+    rec_b: dict[str, object] = {
+        "op_id": "op-b",
+        "device": "vm-b",
+        "prior_state": "running",
+        "did_transition": False,
+        "attempted": False,
+        "cleanup_succeeded": None,
+    }
+    drv = _ConcurrentTransitionFakeDriver(
+        records={"op-a": rec_a, "op-b": rec_b},
+        last_boot_transition=dict(rec_b),
+    )
+
+    boot_res: DriverActionResult | None = None
+    boot_exc: BaseException | None = None
+
+    if case == "embedded_a_over_shared_b":
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=drv.backend,
+            node_id=drv.node_id,
+            action="boot-device",
+            device="vm-a",
+            data={"boot_op_id": "op-a", "boot_transition": dict(rec_a), "did_transition": True},
+        )
+    elif case == "embedded_b_over_shared_a":
+        drv.last_boot_transition = dict(rec_a)
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=drv.backend,
+            node_id=drv.node_id,
+            action="boot-device",
+            device="vm-b",
+            data={
+                "boot_op_id": "op-b",
+                "boot_transition": dict(rec_b),
+                "did_transition": False,
+                "prior_state": "running",
+            },
+        )
+    elif case == "op_id_lookup_a_over_shared_b":
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=drv.backend,
+            node_id=drv.node_id,
+            action="boot-device",
+            device="vm-a",
+            data={"boot_op_id": "op-a"},
+        )
+    elif case == "evicted_op_id_uses_result_not_shared_b":
+        drv._records.pop("op-a", None)
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=drv.backend,
+            node_id=drv.node_id,
+            action="boot-device",
+            device="vm-a",
+            data={"boot_op_id": "op-a", "lifecycle_transition": "started"},
+        )
+    elif case == "inline_did_transition_beats_stale_shared":
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=BackendKind.ANDROID,
+            node_id="local-android",
+            action="boot-device",
+            device="avd-a",
+            data={"did_transition": True, "prior_state": "stopped", "cleanup_succeeded": None},
+        )
+    elif case == "scoped_exc_embedded_beats_shared_b":
+        boot_exc = FabricError("vm-a ip timeout")
+        object.__setattr__(boot_exc, "boot_op_id", "op-a")
+        object.__setattr__(boot_exc, "boot_transition", dict(rec_a))
+    elif case == "scoped_exc_op_id_lookup_beats_shared_b":
+        boot_exc = FabricError("vm-a ip timeout")
+        object.__setattr__(boot_exc, "boot_op_id", "op-a")
+    elif case == "scoped_exc_evicted_op_id_never_borrows_shared_b":
+        drv._records.pop("op-a", None)
+        boot_exc = FabricError("vm-a ip timeout")
+        object.__setattr__(boot_exc, "boot_op_id", "op-a")
+    elif case == "legacy_shared_cleanup_wins_over_partial_res":
+        drv.last_boot_transition = {
+            "device": "legacy-sim",
+            "prior_state": "stopped",
+            "did_transition": True,
+            "attempted": True,
+            "cleanup_succeeded": True,
+        }
+        boot_res = DriverActionResult(
+            ok=False,
+            backend=BackendKind.MAC_NATIVE,
+            node_id="local-mac-native",
+            action="boot-device",
+            device="legacy-sim",
+            data={"lifecycle_transition": "partial_boot", "partial_boot": True},
+        )
+    elif case == "legacy_shared_wins_for_untagged_exc":
+        drv.last_boot_transition = {
+            "device": "legacy-sim",
+            "prior_state": "stopped",
+            "did_transition": True,
+            "attempted": True,
+            "cleanup_succeeded": False,
+        }
+        boot_exc = KeyboardInterrupt()
+
+    got = reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        created_by_ensure=False,
+    )
+    assert got == expected
+
+    # Verify resolve_boot_transition_record never returns op-b's ledger for an op-a request.
+    if "op_a" in case or "_a_" in case or "evicted_op_id" in case:
+        resolved = resolve_boot_transition_record(
+            drv,  # type: ignore[arg-type]
+            boot_res=boot_res,
+            boot_exc=boot_exc,
+        )
+        assert resolved is None or resolved.get("op_id") != "op-b"
+
+
+def test_topology_apply_reconcile_boot_exception_uses_scoped_exception_context(
+    tmp_path: Path,
+) -> None:
+    """Topology rollback retains vm-a on scoped exception despite shared ledger overwrite."""
+    spec = parse_project_spec_toml(
+        """
+schema_version = 1
+
+[project]
+name = "tart-exc-demo"
+
+[devices.mac_a]
+platform = "macos"
+runtime = "macos-26"
+preset = "macos-26-base"
+"""
+    )
+    paths = SimboxPaths(home=tmp_path / "home")
+    stopped: list[str] = []
+
+    class _ScopedExcDriver:
+        node_id = "local-mac-tart-vm"
+        backend = BackendKind.MAC_TART_VM
+        provenance = HardwareProvenance.APPLE_HARDWARE
+
+        def __init__(self) -> None:
+            self.last_boot_transition: dict[str, object] | None = None
+
+        def probe_capabilities(self, *, labels: tuple[str, ...] = ()) -> NodeCapabilityManifest:
+            return NodeCapabilityManifest(
+                node_id=self.node_id,
+                backend=self.backend,
+                provenance=self.provenance,
+                status=NodeStatus.READY,
+                host_os="darwin",
+                host_arch="arm64",
+                cpu_cores=8,
+                memory_gb=16.0,
+                supported_platforms=("macos",),
+                supported_runtimes=("macos", "macos-26"),
+                supported_steps=(StepKind.BOOT,),
+                labels=("local",),
+                probed_at="2026-12-13T00:00:00Z",
+            )
+
+        def list_devices(self) -> list[dict[str, object]]:
+            return []
+
+        def ensure_device(
+            self,
+            device: object,
+            *,
+            dry_run: bool = False,
+        ) -> DriverActionResult:
+            dev_name = str(getattr(device, "name", device))
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="ensure-device",
+                device=dev_name,
+                data={"device_id": dev_name, "created": False, "state": "stopped"},
+            )
+
+        def boot_device(
+            self,
+            device_name: str,
+            *,
+            preset: str | None = None,
+            dry_run: bool = False,
+        ) -> DriverActionResult:
+            # Simulate concurrent vm-b overwriting shared last_boot_transition with a no-op
+            # before vm-a raises with its own operation-scoped boot_transition attached!
+            self.last_boot_transition = {
+                "op_id": "op-b",
+                "device": "vm-b",
+                "prior_state": "running",
+                "did_transition": False,
+                "attempted": False,
+                "cleanup_succeeded": None,
+            }
+            exc = FabricError(f"tart ip timeout for {device_name}")
+            object.__setattr__(exc, "boot_op_id", "op-a")
+            object.__setattr__(
+                exc,
+                "boot_transition",
+                {
+                    "op_id": "op-a",
+                    "device": device_name,
+                    "prior_state": "stopped",
+                    "did_transition": True,
+                    "attempted": True,
+                    "cleanup_succeeded": False,
+                },
+            )
+            raise exc
+
+        def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            stopped.append(device_name)
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="stop-device",
+                device=device_name,
+            )
+
+        def install_app(self, device_name: str, app_path: Path) -> DriverActionResult:
+            raise AssertionError("unused")
+
+        def launch_app(
+            self, device_name: str, bundle_id: str, args: list[str] | None = None
+        ) -> DriverActionResult:
+            raise AssertionError("unused")
+
+        def screenshot(self, device_name: str, output_path: Path) -> DriverActionResult:
+            raise AssertionError("unused")
+
+    registry = DriverRegistry()
+    registry.register(_ScopedExcDriver())  # type: ignore[arg-type]
+    apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
+    assert apply_res.ok is False
+    # Rollback MUST stop mac_a using vm-a's scoped exception ledger instead of skipping it
+    # due to vm-b's did_transition=False shared last_boot_transition!
+    assert stopped == ["mac_a"]
+
+
+@pytest.mark.parametrize(
+    ("cleanup_succeeded", "nested_only", "expect_stopped"),
+    [
+        (True, False, False),
+        (True, True, False),
+        (False, False, True),
+        (None, False, True),
+    ],
+)
+def test_topology_apply_and_reconcile_honor_cleanup_succeeded_on_failed_partial_boot(
+    tmp_path: Path,
+    cleanup_succeeded: bool | None,
+    nested_only: bool,
+    expect_stopped: bool,
+) -> None:
+    """Failed partial boot with cleanup_succeeded=True skips rollback; uncleaned rolls back."""
+    spec = parse_project_spec_toml(
+        """
+schema_version = 1
+
+[project]
+name = "tart-cleanup-demo"
+
+[devices.mac_a]
+platform = "macos"
+runtime = "macos-26"
+preset = "macos-26-base"
+"""
+    )
+    paths = SimboxPaths(home=tmp_path / "home")
+    stopped: list[str] = []
+    returned_boot_results: list[DriverActionResult] = []
+
+    class _PartialBootCleanupDriver:
+        node_id = "local-mac-tart-vm"
+        backend = BackendKind.MAC_TART_VM
+        provenance = HardwareProvenance.APPLE_HARDWARE
+
+        def __init__(self) -> None:
+            self.last_boot_transition: dict[str, object] | None = None
+
+        def probe_capabilities(self, *, labels: tuple[str, ...] = ()) -> NodeCapabilityManifest:
+            return NodeCapabilityManifest(
+                node_id=self.node_id,
+                backend=self.backend,
+                provenance=self.provenance,
+                status=NodeStatus.READY,
+                host_os="darwin",
+                host_arch="arm64",
+                cpu_cores=8,
+                memory_gb=16.0,
+                supported_platforms=("macos",),
+                supported_runtimes=("macos", "macos-26"),
+                supported_steps=(StepKind.BOOT,),
+                labels=("local",),
+                probed_at="2026-12-13T00:00:00Z",
+            )
+
+        def list_devices(self) -> list[dict[str, object]]:
+            return []
+
+        def ensure_device(self, device: object, *, dry_run: bool = False) -> DriverActionResult:
+            dev_name = str(getattr(device, "name", device))
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="ensure-device",
+                device=dev_name,
+                data={"device_id": dev_name, "created": False, "state": "suspended"},
+            )
+
+        def boot_device(
+            self,
+            device_name: str,
+            *,
+            preset: str | None = None,
+            dry_run: bool = False,
+        ) -> DriverActionResult:
+            data: dict[str, object] = {
+                "device_id": device_name,
+                "prior_state": "suspended",
+                "lifecycle_transition": "partial_boot",
+                "partial_boot": True,
+                "cleanup_attempted": True,
+            }
+            if nested_only:
+                data["boot_transition"] = {
+                    "op_id": "op-resume",
+                    "device": device_name,
+                    "prior_state": "suspended",
+                    "did_transition": True,
+                    "partial_boot": True,
+                    "cleanup_attempted": True,
+                    "cleanup_succeeded": cleanup_succeeded,
+                }
+            else:
+                data["cleanup_succeeded"] = cleanup_succeeded
+            res = DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="boot-device",
+                device=device_name,
+                detail="resume child exited early; preserved suspended VM",
+                data=data,
+            )
+            returned_boot_results.append(res)
+            return res
+
+        def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            stopped.append(device_name)
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="stop-device",
+                device=device_name,
+            )
+
+        def install_app(self, device_name: str, app_path: Path) -> DriverActionResult:
+            raise AssertionError("unused")
+
+        def launch_app(
+            self, device_name: str, bundle_id: str, args: list[str] | None = None
+        ) -> DriverActionResult:
+            raise AssertionError("unused")
+
+        def screenshot(self, device_name: str, output_path: Path) -> DriverActionResult:
+            raise AssertionError("unused")
+
+    drv = _PartialBootCleanupDriver()
+    registry = DriverRegistry()
+    registry.register(drv)  # type: ignore[arg-type]
+    apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
+    assert apply_res.ok is False
+    assert stopped == (["mac_a"] if expect_stopped else [])
+    assert len(returned_boot_results) == 1
+
+    # Verify reconcile_boot_ownership agrees on the EXACT same boot result passed through
+    # apply_topology (including nested_only=True boot_transition cleanup records), AND on a
+    # flat-only partial_boot result with no did_transition / boot_transition wrapper.
+    drv.last_boot_transition = None
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=returned_boot_results[0],
+        boot_exc=None,
+        created_by_ensure=False,
+    ) == (expect_stopped, False, False, False)
+
+    flat_control = DriverActionResult(
+        ok=False,
+        backend=drv.backend,
+        node_id=drv.node_id,
+        action="boot-device",
+        device="mac_a",
+        data={
+            "lifecycle_transition": "partial_boot",
+            "partial_boot": True,
+            "cleanup_succeeded": cleanup_succeeded,
+        },
+    )
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=flat_control,
+        boot_exc=None,
+        created_by_ensure=False,
+    ) == (expect_stopped, False, False, False)
+
+
+@pytest.mark.parametrize("flag_key", ["preserve_saved_state", "published_live"])
+def test_reconcile_boot_ownership_suppresses_stop_for_failed_or_interrupted_protected_boots(
+    flag_key: str,
+) -> None:
+    """CR R16 #4 + #5: failed/exceptional boots with preserve_saved_state or published_live
+    never claim stop-rollback ownership, while normal ok=True boots retain ownership."""
+
+    class _MinimalDriver:
+        def __init__(self) -> None:
+            self.last_boot_transition: dict[str, object] | None = None
+
+    drv = _MinimalDriver()
+    protected_transition: dict[str, object] = {
+        "op_id": "op-prot",
+        "did_transition": True,
+        "partial_boot": True,
+        "attempted": True,
+        "cleanup_succeeded": False,
+        flag_key: True,
+    }
+    drv.last_boot_transition = dict(protected_transition)
+
+    # 1) Failed DriverActionResult with nested boot_transition flag -> no stop ownership.
+    failed_res = DriverActionResult(
+        ok=False,
+        backend=BackendKind.MAC_TART_VM,
+        node_id="local-mac-tart-vm",
+        action="boot-device",
+        device="mac_a",
+        data={
+            "boot_op_id": "op-prot",
+            "boot_transition": dict(protected_transition),
+            "partial_boot": True,
+            "cleanup_succeeded": False,
+            flag_key: True,
+        },
+    )
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=failed_res,
+        boot_exc=None,
+        created_by_ensure=False,
+    ) == (False, False, False, False)
+
+    # 2) Flat fallback (no last_boot_transition / did_transition) on failed result -> no stop.
+    drv.last_boot_transition = None
+    flat_failed = DriverActionResult(
+        ok=False,
+        backend=BackendKind.MAC_TART_VM,
+        node_id="local-mac-tart-vm",
+        action="boot-device",
+        device="mac_a",
+        data={"partial_boot": True, "cleanup_succeeded": False, flag_key: True},
+    )
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=flat_failed,
+        boot_exc=None,
+        created_by_ensure=False,
+    ) == (False, False, False, False)
+
+    # 3) Escaping exception carrying protected boot_transition -> no stop ownership.
+    ki = KeyboardInterrupt("interrupted")
+    object.__setattr__(ki, "boot_op_id", "op-prot")
+    object.__setattr__(ki, "boot_transition", dict(protected_transition))
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=None,
+        boot_exc=ki,
+        created_by_ensure=False,
+    ) == (False, False, False, False)
+
+    # 4) CR R17 #1: outer veto in `boot_res.data` MUST win even when embedded `boot_transition`
+    # has `did_transition=True` WITHOUT repeating the veto flag!
+    unflagged_transition: dict[str, object] = {
+        "op_id": "op-outer-only",
+        "did_transition": True,
+        "partial_boot": True,
+        "attempted": True,
+        "cleanup_succeeded": False,
+    }
+    drv.last_boot_transition = dict(unflagged_transition)
+    outer_veto_failed = DriverActionResult(
+        ok=False,
+        backend=BackendKind.MAC_TART_VM,
+        node_id="local-mac-tart-vm",
+        action="boot-device",
+        device="mac_a",
+        data={
+            "boot_op_id": "op-outer-only",
+            "boot_transition": dict(unflagged_transition),
+            "partial_boot": True,
+            "cleanup_succeeded": False,
+            flag_key: True,
+        },
+    )
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=outer_veto_failed,
+        boot_exc=None,
+        created_by_ensure=False,
+    ) == (False, False, False, False)
+
+    # 5) Inverse control: normal ok=True boot with published_live=True STILL retains ownership!
+    ok_transition = {
+        "op_id": "op-ok",
+        "did_transition": True,
+        "partial_boot": False,
+        "attempted": True,
+        "cleanup_succeeded": None,
+        "published_live": True,
+    }
+    ok_res = DriverActionResult(
+        ok=True,
+        backend=BackendKind.MAC_TART_VM,
+        node_id="local-mac-tart-vm",
+        action="boot-device",
+        device="mac_a",
+        data={
+            "boot_op_id": "op-ok",
+            "boot_transition": ok_transition,
+            "lifecycle_transition": "started",
+            "published_live": True,
+        },
+    )
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=ok_res,
+        boot_exc=None,
+        created_by_ensure=False,
+    ) == (True, False, False, False)
+
+
+@pytest.mark.parametrize("conflict", [True, False])
+def test_boot_evidence_reads_one_ownership_snapshot(conflict: bool) -> None:
+    from unittest.mock import PropertyMock
+
+    from simbox.fabric.protocol import resolve_boot_evidence
+    from simbox.fabric.sweep import _cleanup_booted_devices
+
+    a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    driver = MagicMock()
+    driver.backend = BackendKind.LINUX_X86SIM
+    record = PropertyMock(
+        side_effect=[{"did_transition": True, "udid": a}, {"did_transition": True, "udid": b}]
+    )
+    type(driver).last_boot_transition = record
+    result = DriverActionResult(
+        ok=True,
+        backend=driver.backend,
+        node_id="worker",
+        action="boot-device",
+        data={"device_uuid": b if conflict else a.upper()},
+    )
+    evidence = resolve_boot_evidence(driver, boot_res=result)
+    assert record.call_count == 1
+    assert evidence.conflicting_identity is conflict
+    assert evidence.ownership[0] is not conflict
+    if conflict:
+        assert evidence.verified_uuid is None and evidence.ownership[2]
+    else:
+        assert evidence.verified_uuid == a
+        assert not _cleanup_booted_devices({("worker", a): (driver, a, True)})
+        driver.stop_device.assert_called_once_with(a, by_uuid=True, allow_ambiguous_cli=False)
+
+
+@pytest.mark.parametrize("embedded", [True, False])
+@pytest.mark.parametrize("raised", [True, False])
+@pytest.mark.parametrize("record_id", ["op-a", "op-b", None])
+def test_mismatched_operation_cannot_authorize_cleanup(
+    embedded: bool, raised: bool, record_id: str | None
+) -> None:
+    from simbox.fabric.protocol import resolve_boot_evidence
+
+    uid = "11111111-aaaa-4bbb-8ccc-111111111111"
+    driver = MagicMock()
+    record = {"op_id": record_id, "did_transition": True, "device_uuid": uid}
+    driver.get_boot_transition.return_value = record
+    driver.last_boot_transition = {"op_id": "op-a", "did_transition": True}
+    exc = KeyboardInterrupt() if raised else None
+    result = None
+    if exc is not None:
+        object.__setattr__(exc, "boot_op_id", "op-a")
+        if embedded:
+            object.__setattr__(exc, "boot_transition", record)
+    else:
+        result = DriverActionResult(
+            ok=True,
+            backend=BackendKind.LINUX_X86SIM,
+            node_id="worker",
+            action="boot-device",
+            data={
+                "boot_op_id": "op-a",
+                "lifecycle_transition": "started",
+                **({"boot_transition": record} if embedded else {}),
+            },
+        )
+    evidence = resolve_boot_evidence(driver, boot_res=result, boot_exc=exc, created_by_ensure=True)
+    if record_id == "op-a":
+        assert evidence.ownership[0] and evidence.verified_uuid == uid
+    else:
+        assert evidence.conflicting_identity and evidence.verified_uuid is None
+        assert not evidence.ownership[0] and evidence.ownership[2]
+    assert driver.get_boot_transition.call_count == int(not embedded)
+
+
+@pytest.mark.parametrize("invalid", [None, "", " ", False, 7])
+def test_malformed_operation_tag_never_falls_back_to_shared_transition(invalid: object) -> None:
+    from simbox.fabric.protocol import resolve_boot_evidence
+
+    driver = MagicMock()
+    driver.last_boot_transition = {"op_id": "other", "did_transition": True}
+    result = DriverActionResult(
+        ok=True,
+        backend=BackendKind.LINUX_X86SIM,
+        node_id="worker",
+        action="boot-device",
+        data={"boot_op_id": invalid, "lifecycle_transition": "started"},
+    )
+    evidence = resolve_boot_evidence(driver, boot_res=result)
+    assert evidence.conflicting_identity and not evidence.ownership[0]
+    driver.get_boot_transition.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "case", ["sole", "held", "foreign", "duplicate", "inline", "mesh", "unready", "label"]
+)
+def test_simulator_boot_evidence_cannot_borrow_a_selector(case: str) -> None:
+    from simbox.fabric.protocol import resolve_boot_evidence
+
+    uid = "11111111-aaaa-4bbb-8ccc-111111111111"
+    other = "22222222-aaaa-4bbb-8ccc-222222222222"
+    if case == "mesh":
+        driver = MagicMock(spec=["is_remote_mesh_driver"])
+        driver.is_remote_mesh_driver = True
+    else:
+        driver = MagicMock(spec=[])
+    ensure = DriverActionResult(
+        ok=True,
+        backend=BackendKind.LINUX_X86SIM,
+        node_id="worker",
+        action="ensure-device",
+        data={"udid": uid},
+    )
+    payload = {
+        "sole": {"boot": {"device_uuid": uid.upper()}},
+        "held": {"boot_transition": {"udid": uid, "did_transition": True}},
+        "foreign": {"boot": {"device_uuid": other}},
+        "duplicate": {"device": {"id": other}, "udid": uid},
+        "inline": {"boot_op_id": "a", "op_id": "b", "udid": uid},
+        "mesh": {
+            "boot_op_id": "a",
+            "op_id": "job",
+            "mesh_op_id": "job",
+            "outcome": "ok",
+            "boot_transition": {"op_id": "a", "udid": uid, "did_transition": True},
+        },
+        "unready": {"boot": {"device_uuid": uid, "reached_home": False}},
+        "label": {"boot_transition": {"device": uid, "did_transition": True}},
+    }[case]
+    res = DriverActionResult(
+        ok=True,
+        backend=BackendKind.LINUX_X86SIM,
+        node_id="worker",
+        action="boot-device",
+        data={"did_transition": True, **payload},
+    )
+    evidence = resolve_boot_evidence(driver, boot_res=res, ensure_res=ensure)
+    if case in {"foreign", "duplicate", "inline"}:
+        assert evidence.conflicting_identity and not evidence.ownership[0]
+        assert evidence.verified_uuid is None
+    else:
+        assert not evidence.conflicting_identity and evidence.ownership[0]
+        assert evidence.verified_uuid == (None if case == "label" else uid)
+        assert evidence.unready is (case == "unready")

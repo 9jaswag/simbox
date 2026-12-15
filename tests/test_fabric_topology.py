@@ -22,6 +22,7 @@ from simbox.fabric.drivers import (
     LinuxKvmVmDriver,
     LinuxX86SimDriver,
     MacNativeDriver,
+    MacTartVmDriver,
     PhysicalIosDriver,
     build_default_registry,
 )
@@ -411,18 +412,20 @@ class TestBuildDefaultRegistry:
             BackendKind.MAC_NATIVE,
             BackendKind.ANDROID,
             BackendKind.PHYSICAL_IOS,
+            BackendKind.MAC_TART_VM,
         )
         assert isinstance(registry.get(BackendKind.LINUX_X86SIM), LinuxX86SimDriver)
         assert isinstance(registry.get(BackendKind.LINUX_KVM_VM), LinuxKvmVmDriver)
         assert isinstance(registry.get(BackendKind.MAC_NATIVE), MacNativeDriver)
         assert isinstance(registry.get(BackendKind.ANDROID), AndroidDriver)
         assert isinstance(registry.get(BackendKind.PHYSICAL_IOS), PhysicalIosDriver)
+        assert isinstance(registry.get(BackendKind.MAC_TART_VM), MacTartVmDriver)
         for driver in registry.all_drivers():
             assert isinstance(driver, SimboxDriver)
 
     def test_default_paths_and_invalid_paths_rejected(self) -> None:
         registry = build_default_registry()
-        assert len(registry.backends()) == 5
+        assert len(registry.backends()) == 6
 
         with pytest.raises(FabricError, match="SimboxPaths"):
             build_default_registry("/not/a/simbox-paths")  # type: ignore[arg-type]
