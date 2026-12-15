@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,19 @@ from simbox.fabric.models import (
     NodeStatus,
     StepKind,
     validate_fabric_slug,
+)
+from simbox.fabric.protocol import (
+    DYNAMIC_TYPE_TO_SIMCTL,
+    capture_app_preferences_defaults,
+    copy_contained_regular_files,
+    restore_contained_regular_files,
+    sanitize_detail,
+    serialize_plist_defaults,
+    validate_dynamic_type,
+    validate_tcc_permissions,
+    validate_ui_appearance,
+    validate_ui_locale,
+    validate_ui_posture,
 )
 from simbox.fabric.router import runtime_matches
 from simbox.paths import SimboxPaths
@@ -2336,6 +2350,551 @@ class MacNativeDriver:
                 "timed_out": False,
                 "stdout": stdout_summary,
                 "stderr": stderr_summary,
+            },
+        )
+
+    def configure_ui(
+        self,
+        device_name: str,
+        *,
+        appearance: str | None = None,
+        dynamic_type: str | None = None,
+        locale: str | None = None,
+        posture: str | None = None,
+        timeout: float = 30.0,
+    ) -> DriverActionResult:
+        """Configure macOS Simulator UI appearance, Dynamic Type, and locale via ``simctl``."""
+        validated_name = _validate_device_identifier(device_name)
+        clean_app = validate_ui_appearance(appearance) if appearance is not None else None
+        clean_dt = validate_dynamic_type(dynamic_type) if dynamic_type is not None else None
+        clean_loc = validate_ui_locale(locale) if locale is not None else None
+        clean_posture = validate_ui_posture(posture) if posture is not None else None
+        validated_timeout = validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        started = time.monotonic()
+        xcrun_bin = self._require_binary(
+            "xcrun",
+            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        )
+        udid = self._resolve_device_udid(validated_name)
+
+        applied: dict[str, str] = {}
+        unsupported_axes: dict[str, str] = {}
+
+        if clean_app is not None:
+            if clean_app in {"light", "dark"}:
+                proc = self._run_tool(
+                    [xcrun_bin, "simctl", "ui", udid, "appearance", clean_app],
+                    timeout=validated_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                )
+                if proc.returncode != 0:
+                    detail = _sanitize_single_line(proc.stderr or proc.stdout)
+                    raise FabricError(
+                        f"simctl ui appearance {clean_app!r} failed (exit {proc.returncode}): "
+                        f"{detail}"
+                    )
+                applied["appearance"] = clean_app
+            else:
+                unsupported_axes["appearance"] = (
+                    f"{clean_app!r} has no standalone 'simctl ui appearance' toggle"
+                )
+
+        if clean_dt is not None:
+            simctl_cat = DYNAMIC_TYPE_TO_SIMCTL[clean_dt]
+            proc = self._run_tool(
+                [xcrun_bin, "simctl", "ui", udid, "content_size", simctl_cat],
+                timeout=validated_timeout,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            )
+            if proc.returncode != 0:
+                detail = _sanitize_single_line(proc.stderr or proc.stdout)
+                raise FabricError(
+                    f"simctl ui content_size {simctl_cat!r} failed (exit {proc.returncode}): "
+                    f"{detail}"
+                )
+            applied["dynamic_type"] = clean_dt
+
+        if clean_loc is not None:
+            lang_tag = clean_loc.replace("_", "-")
+            prior_locale: str | None = None
+            try:
+                read_proc = self._run_tool(
+                    [
+                        xcrun_bin,
+                        "simctl",
+                        "spawn",
+                        udid,
+                        "defaults",
+                        "read",
+                        ".GlobalPreferences",
+                        "AppleLocale",
+                    ],
+                    timeout=validated_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                )
+            except (FabricError, SimboxError, OSError) as exc:
+                msg = (
+                    exc.message
+                    if isinstance(exc, SimboxError)
+                    else (str(exc) or type(exc).__name__)
+                )
+                raise FabricError(
+                    f"Failed to read prior AppleLocale before changing locale: "
+                    f"{_sanitize_single_line(msg)}",
+                    hint=(
+                        "Refused to overwrite AppleLocale because the existing value could not "
+                        "be determined safely."
+                    ),
+                ) from exc
+            if read_proc.returncode == 0:
+                if _is_stdout_truncated(read_proc):
+                    raise FabricError(
+                        "Failed to read prior AppleLocale before changing locale: "
+                        "defaults read output was truncated",
+                        hint=(
+                            "Refused to overwrite AppleLocale because the existing value could "
+                            "not be determined safely."
+                        ),
+                    )
+                prior_locale = read_proc.stdout.strip()
+            else:
+                read_stderr_lower = (read_proc.stderr or "").lower()
+                if "does not exist" in read_stderr_lower:
+                    prior_locale = None
+                else:
+                    detail = _sanitize_single_line(read_proc.stderr or read_proc.stdout)
+                    raise FabricError(
+                        f"Failed to read prior AppleLocale before changing locale "
+                        f"(exit {read_proc.returncode}): {detail}",
+                        hint=(
+                            "Refused to overwrite AppleLocale because the existing value could "
+                            "not be determined safely."
+                        ),
+                    )
+
+            proc = self._run_tool(
+                [
+                    xcrun_bin,
+                    "simctl",
+                    "spawn",
+                    udid,
+                    "defaults",
+                    "write",
+                    ".GlobalPreferences",
+                    "AppleLocale",
+                    "-string",
+                    clean_loc,
+                ],
+                timeout=validated_timeout,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            )
+            if proc.returncode != 0:
+                detail = _sanitize_single_line(proc.stderr or proc.stdout)
+                raise FabricError(
+                    f"simctl spawn defaults AppleLocale failed (exit {proc.returncode}): {detail}"
+                )
+
+            def _rollback_locale() -> str | None:
+                rollback_cmd = (
+                    [
+                        xcrun_bin,
+                        "simctl",
+                        "spawn",
+                        udid,
+                        "defaults",
+                        "write",
+                        ".GlobalPreferences",
+                        "AppleLocale",
+                        "-string",
+                        prior_locale,
+                    ]
+                    if prior_locale is not None
+                    else [
+                        xcrun_bin,
+                        "simctl",
+                        "spawn",
+                        udid,
+                        "defaults",
+                        "delete",
+                        ".GlobalPreferences",
+                        "AppleLocale",
+                    ]
+                )
+                try:
+                    rb_proc = self._run_tool(
+                        rollback_cmd,
+                        timeout=validated_timeout,
+                        max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                    )
+                except (FabricError, SimboxError, OSError) as rb_exc:
+                    rb_msg = (
+                        rb_exc.message
+                        if isinstance(rb_exc, SimboxError)
+                        else (str(rb_exc) or type(rb_exc).__name__)
+                    )
+                    return _sanitize_single_line(rb_msg) or type(rb_exc).__name__
+                if rb_proc.returncode != 0:
+                    rb_detail = _sanitize_single_line(rb_proc.stderr or rb_proc.stdout)
+                    return (
+                        f"exit {rb_proc.returncode}: {rb_detail}"
+                        if rb_detail
+                        else f"exit {rb_proc.returncode}"
+                    )
+                return None
+
+            try:
+                lang_proc = self._run_tool(
+                    [
+                        xcrun_bin,
+                        "simctl",
+                        "spawn",
+                        udid,
+                        "defaults",
+                        "write",
+                        ".GlobalPreferences",
+                        "AppleLanguages",
+                        "-array",
+                        lang_tag,
+                    ],
+                    timeout=validated_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                )
+            except BaseException as lang_exc:
+                rb_err = _rollback_locale()
+                if rb_err is not None and isinstance(lang_exc, Exception):
+                    orig_msg = (
+                        lang_exc.message
+                        if isinstance(lang_exc, SimboxError)
+                        else (str(lang_exc) or type(lang_exc).__name__)
+                    )
+                    raise FabricError(
+                        f"{_sanitize_single_line(orig_msg)}; "
+                        f"AppleLocale rollback also failed ({rb_err})"
+                    ) from lang_exc
+                raise
+            if lang_proc.returncode != 0:
+                rb_err = _rollback_locale()
+                detail = _sanitize_single_line(lang_proc.stderr or lang_proc.stdout)
+                msg = (
+                    f"simctl spawn defaults AppleLanguages failed (exit {lang_proc.returncode}): "
+                    f"{detail}"
+                )
+                if rb_err is not None:
+                    msg += f"; AppleLocale rollback also failed ({rb_err})"
+                raise FabricError(msg)
+            applied["locale"] = clean_loc
+
+        if clean_posture is not None:
+            if clean_posture == "default":
+                applied["posture"] = "default"
+            else:
+                unsupported_axes["posture"] = (
+                    f"posture {clean_posture!r} is not supported directly by local mac-native "
+                    "simctl without foldable screenConfig hardware"
+                )
+
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="configure-ui",
+            device=_to_result_device_slug(validated_name, udid),
+            detail=(
+                f"Configured UI axes on {validated_name!r} ({udid}): "
+                + (", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none")
+            ),
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={
+                "udid": udid,
+                "device_name": validated_name,
+                "applied": applied,
+                "unsupported_axes": unsupported_axes,
+            },
+        )
+
+    def capture_accessibility_tree(
+        self,
+        device_name: str,
+        *,
+        timeout: float = 30.0,
+    ) -> DriverActionResult:
+        """Report honest a11y capture capability on local macOS ``simctl``."""
+        validated_name = _validate_device_identifier(device_name)
+        validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        started = time.monotonic()
+        return DriverActionResult(
+            ok=False,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="capture-a11y",
+            device=_to_result_device_slug(validated_name),
+            detail=(
+                "xcrun simctl does not provide a native accessibility tree dump CLI; use "
+                "'simbox interop agent-device' or linux-x86sim snapshot for a11y tree capture."
+            ),
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={"supported": False, "unsupported": True, "elements": []},
+        )
+
+    def capture_app_state(
+        self,
+        device_name: str,
+        bundle_id: str,
+        staging_dir: Path,
+        *,
+        timeout: float = 60.0,
+    ) -> DriverActionResult:
+        """Capture app container files and ``UserDefaults`` from a macOS simulator."""
+        validated_name = _validate_device_identifier(device_name)
+        validated_bundle = _validate_bundle_id(bundle_id)
+        validated_timeout = validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        stage_root = _resolve_path_safe(
+            _validate_raw_path(staging_dir, "staging_dir"), "staging_dir"
+        )
+        started = time.monotonic()
+        xcrun_bin = self._require_binary(
+            "xcrun",
+            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        )
+        udid = self._resolve_device_udid(validated_name)
+
+        cont_proc = self._run_tool(
+            [xcrun_bin, "simctl", "get_app_container", udid, validated_bundle, "data"],
+            timeout=validated_timeout,
+            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+        )
+        if cont_proc.returncode != 0:
+            detail = _sanitize_single_line(cont_proc.stderr or cont_proc.stdout)
+            raise FabricError(
+                f"simctl get_app_container failed for {validated_bundle!r} on {udid} "
+                f"(exit {cont_proc.returncode}): {detail}",
+                hint="Ensure the app is installed on the simulator before capturing state.",
+            )
+        container_raw = cont_proc.stdout.strip()
+        container_path = _resolve_path_safe(
+            _validate_raw_path(container_raw, "app container"), "app container"
+        )
+        defaults_map, exclude_paths = capture_app_preferences_defaults(
+            container_path,
+            validated_bundle,
+            max_bytes=_MAX_SIMCTL_JSON_BYTES,
+        )
+        copied_files, copied_bytes = copy_contained_regular_files(
+            container_path,
+            stage_root / "files",
+            exclude_rel_paths=exclude_paths,
+        )
+
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="capture-app-state",
+            device=_to_result_device_slug(validated_name, udid),
+            detail=(
+                f"Captured {len(copied_files)} file(s) ({copied_bytes} bytes) and "
+                f"{len(defaults_map)} default key(s) for {validated_bundle!r}"
+            ),
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={
+                "udid": udid,
+                "bundle_id": validated_bundle,
+                "files": copied_files,
+                "total_bytes": copied_bytes,
+                "defaults": defaults_map,
+                "permissions": {},
+                "permissions_observed": False,
+            },
+        )
+
+    def terminate_app(
+        self,
+        device_name: str,
+        bundle_id: str,
+        *,
+        timeout: float = 30.0,
+    ) -> DriverActionResult:
+        """Terminate an app cleanly via ``xcrun simctl terminate`` without stopping the sim."""
+        validated_name = _validate_device_identifier(device_name)
+        validated_bundle = _validate_bundle_id(bundle_id)
+        validated_timeout = validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        started = time.monotonic()
+        xcrun_bin = self._require_binary(
+            "xcrun",
+            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        )
+        udid = self._resolve_device_udid(validated_name)
+        proc = self._run_tool(
+            [xcrun_bin, "simctl", "terminate", udid, validated_bundle],
+            timeout=validated_timeout,
+            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+        )
+        stderr_lower = (proc.stderr or "").lower()
+        already_stopped = proc.returncode != 0 and (
+            "found nothing to terminate" in stderr_lower or "not running" in stderr_lower
+        )
+        ok = proc.returncode == 0 or already_stopped
+        detail = (
+            f"App {validated_bundle!r} was not running on {validated_name!r} ({udid})"
+            if already_stopped
+            else (
+                f"Terminated {validated_bundle!r} on {validated_name!r} ({udid})"
+                if ok
+                else _sanitize_single_line(proc.stderr or proc.stdout)
+                or f"simctl terminate failed (exit {proc.returncode})"
+            )
+        )
+        return DriverActionResult(
+            ok=ok,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="terminate-app",
+            device=_to_result_device_slug(validated_name, udid),
+            detail=detail,
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={
+                "udid": udid,
+                "bundle_id": validated_bundle,
+                "already_stopped": already_stopped,
+            },
+        )
+
+    def restore_app_state(
+        self,
+        device_name: str,
+        bundle_id: str,
+        staging_dir: Path,
+        *,
+        defaults: Mapping[str, Any] | None = None,
+        permissions: Mapping[str, str] | None = None,
+        strict_permissions: bool = False,
+        timeout: float = 60.0,
+    ) -> DriverActionResult:
+        """Restore app container files transactionally and apply TCC permissions best-effort.
+
+        App-container files and lossless binary preference plists are staged and swapped
+        transactionally with rollback on interruption. Subsequent TCC privacy updates via
+        ``xcrun simctl privacy`` are non-transactional and reported per service in
+        ``permissions_applied`` / ``permissions_failed``.
+        """
+        validated_name = _validate_device_identifier(device_name)
+        validated_bundle = _validate_bundle_id(bundle_id)
+        validated_timeout = validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        if not isinstance(strict_permissions, bool):
+            raise FabricError("strict_permissions must be a bool")
+        clean_perms = validate_tcc_permissions(permissions) if permissions is not None else {}
+        stage_root = _resolve_path_safe(
+            _validate_raw_path(staging_dir, "staging_dir"), "staging_dir"
+        )
+        started = time.monotonic()
+
+        staged_files = stage_root / "files"
+        if not os.path.lexists(staged_files):
+            src_files_root: Path | None = None
+        elif staged_files.is_symlink() or not staged_files.is_dir():
+            raise FabricError(f"Staged files path must be a real directory: {staged_files}")
+        else:
+            src_files_root = staged_files
+
+        # Pre-serialize and validate defaults BEFORE touching the simulator or live container.
+        extra_writes: dict[str, bytes] = {}
+        defaults_written = False
+        if defaults:
+            extra_writes[f"Library/Preferences/{validated_bundle}.plist"] = (
+                serialize_plist_defaults(defaults)
+            )
+            defaults_written = True
+
+        xcrun_bin = self._require_binary(
+            "xcrun",
+            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        )
+        udid = self._resolve_device_udid(validated_name)
+
+        cont_proc = self._run_tool(
+            [xcrun_bin, "simctl", "get_app_container", udid, validated_bundle, "data"],
+            timeout=validated_timeout,
+            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+        )
+        if cont_proc.returncode != 0:
+            detail = _sanitize_single_line(cont_proc.stderr or cont_proc.stdout)
+            raise FabricError(
+                f"simctl get_app_container failed for {validated_bundle!r} on {udid} "
+                f"(exit {cont_proc.returncode}): {detail}",
+                hint="Install the app on the simulator before restoring state.",
+            )
+        container_path = _resolve_path_safe(
+            _validate_raw_path(cont_proc.stdout.strip(), "app container"), "app container"
+        )
+
+        copied_files, copied_bytes = restore_contained_regular_files(
+            src_files_root,
+            container_path,
+            extra_writes=extra_writes or None,
+            replace_subdirs=True,
+        )
+
+        applied_perms: dict[str, str] = {}
+        failed_perms: dict[str, str] = {}
+        for svc, act in sorted(clean_perms.items()):
+            try:
+                perm_proc = self._run_tool(
+                    [xcrun_bin, "simctl", "privacy", udid, act, svc, validated_bundle],
+                    timeout=validated_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                )
+            except (FabricError, SimboxError, OSError) as exc:
+                msg = (
+                    exc.message
+                    if isinstance(exc, SimboxError)
+                    else (str(exc) or type(exc).__name__)
+                )
+                failed_perms[svc] = sanitize_detail(msg)
+                continue
+            if perm_proc.returncode != 0:
+                detail = _sanitize_single_line(perm_proc.stderr or perm_proc.stdout)
+                failed_perms[svc] = detail or f"exit {perm_proc.returncode}"
+            else:
+                applied_perms[svc] = act
+
+        ok = not failed_perms
+        return DriverActionResult(
+            ok=ok,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="restore-app-state",
+            device=_to_result_device_slug(validated_name, udid),
+            detail=(
+                f"Restored {len(copied_files)} file(s), defaults={defaults_written}, "
+                f"and {len(applied_perms)}/{len(clean_perms)} permission(s) "
+                f"for {validated_bundle!r}"
+                + (
+                    f"; failed permissions: {', '.join(sorted(failed_perms))}"
+                    if failed_perms
+                    else ""
+                )
+            ),
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={
+                "udid": udid,
+                "bundle_id": validated_bundle,
+                "files": copied_files,
+                "total_bytes": copied_bytes,
+                "defaults_written": defaults_written,
+                "permissions_requested": dict(clean_perms),
+                "permissions_applied": applied_perms,
+                "permissions_unsupported": {},
+                "permissions_failed": failed_perms,
             },
         )
 
