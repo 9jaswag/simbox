@@ -18,6 +18,7 @@ import tarfile
 import threading
 import time
 import zlib
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -26,10 +27,13 @@ from _iphone_helpers import (
     SAMPLE_UDID,
     SAMPLE_UDID_2,
     _bash_compat32_argv,
+    _bash_executable,
+    _bash_supports_compat32,
     _completed,
     _completed_bytes,
     _controlled_bash_env,
     _minimal_valid_png,
+    _resolve_system_tool,
     _write_python3_wrapper,
 )
 
@@ -40,6 +44,7 @@ from simbox.iphone import (
     IphoneBridge,
     SshConfig,
     _validate_app_bundle_tree,
+    _wrap_guest_timeout,
     parse_guest_environment,
     parse_simctl_devices,
     validate_bundle_id,
@@ -797,9 +802,57 @@ Connected Ports:
             with pytest.raises(IphoneBridgeError, match="Invalid display selector"):
                 validate_display_selector(bad)
 
-    def test_wrap_guest_timeout_compat32_validation_and_fast_commands(self) -> None:
-        from simbox.iphone import _wrap_guest_timeout
+    @staticmethod
+    def _watchdog_env(tmp_path: Path) -> dict[str, str]:
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "LC_ALL": "C",
+            "TMPDIR": str(tmp_path),
+        }
+        # The generated command launches another bash -c. Launcher options do not
+        # propagate, and native Bash 3.2 already has the intended semantics.
+        if _bash_supports_compat32(_bash_executable()):
+            env["BASH_COMPAT"] = "3.2"
+        return env
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _watchdog_process(command: str, env: dict[str, str]) -> Iterator[subprocess.Popen[str]]:
+        proc = subprocess.Popen(
+            _bash_compat32_argv("-c", command),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            yield proc
+        finally:
+            # A descendant can hold the pipes open even after the wrapper exits.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+    def _run_watchdog(self, command: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        with self._watchdog_process(command, env) as proc:
+            stdout, stderr = proc.communicate(timeout=10)
+            return subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
+
+    @staticmethod
+    def _assert_leaf_exited(stdout: str, pid: int) -> None:
+        # The leaf identifies itself on the captured pipe before exec'ing sleep.
+        # communicate() cannot see EOF while a running or stopped sleep holds
+        # that writer. A dead, unreaped orphan has already closed it.
+        assert pid > 0
+        assert stdout == f"leaf {pid}\n"
+
+    def test_wrap_guest_timeout_compat32_success(self, tmp_path: Path) -> None:
         # Validation rejects invalid inputs.
         with pytest.raises(IphoneBridgeError):
             _wrap_guest_timeout("", 5.0)
@@ -809,106 +862,215 @@ Connected Ports:
             with pytest.raises(SshError):
                 _wrap_guest_timeout("echo hi", bad_to)  # type: ignore[arg-type]
 
+        base_env = self._watchdog_env(tmp_path)
         # Fast command preserves stdout and exit code cleanly under bash -O compat32.
+        if "BASH_COMPAT" in base_env:
+            probe = self._run_watchdog(_wrap_guest_timeout("shopt -q compat32", 5.0), base_env)
+            assert probe.returncode == 0, probe.stderr
         wrapped_ok = _wrap_guest_timeout("printf 'hello-duo\\n'", 5.0)
-        proc_ok = subprocess.run(
-            _bash_compat32_argv("-c", wrapped_ok),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        proc_ok = self._run_watchdog(wrapped_ok, base_env)
         assert proc_ok.returncode == 0, proc_ok.stderr
         assert proc_ok.stdout == "hello-duo\n"
 
         # Non-zero exit code preserved.
         wrapped_rc = _wrap_guest_timeout("exit 7", 5.0)
-        proc_rc = subprocess.run(
-            _bash_compat32_argv("-c", wrapped_rc),
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
+        proc_rc = self._run_watchdog(wrapped_rc, base_env)
         assert proc_rc.returncode == 7
 
     def test_wrap_guest_timeout_compat32_kill_on_stall(self, tmp_path: Path) -> None:
-        from simbox.iphone import _wrap_guest_timeout
-
-        # Stalled multi-level grandchild ignoring SIGTERM is SIGKILLed promptly (<5s)
-        # with unconditional leaf PID verification and returns 124 cleanly.
+        # A TERM-ignoring leaf outlives the subprocess deadline unless the watchdog kills it.
         pid_file = tmp_path / "stalled.pid"
         q_pid = shlex.quote(str(pid_file))
         q_tmp = shlex.quote(f"{pid_file}.tmp")
         inner_stall = (
-            f"trap '' TERM; printf '%s\\n' \"$$\" > {q_tmp} && mv {q_tmp} {q_pid}; exec sleep 30"
+            f"trap '' TERM; printf '%s\\n' \"$$\" > {q_tmp} && mv {q_tmp} {q_pid}; "
+            'printf "leaf %s\\n" "$$"; exec sleep 30'
         )
         stall_cmd = f"sh -c {shlex.quote(f'sh -c {shlex.quote(inner_stall)}; true')}"
         wrapped_stall = _wrap_guest_timeout(stall_cmd, 1.0)
-        t0 = time.monotonic()
-        proc_stall = subprocess.run(
-            _bash_compat32_argv("-c", wrapped_stall),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        elapsed_stall = time.monotonic() - t0
+        proc_stall = self._run_watchdog(wrapped_stall, self._watchdog_env(tmp_path))
         assert proc_stall.returncode == 124
         assert "timed out after 1s" in proc_stall.stderr
-        assert elapsed_stall < 7.5, f"watchdog hung for {elapsed_stall:.2f}s"
         assert pid_file.exists(), "leaf PID file was never written"
         leaf_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        # The watchdog can exit before the OS reaps the orphaned grandchild.
-        # Require PID disappearance well before the 30s sleep would finish.
-        while time.monotonic() < t0 + 7.5:
-            try:
-                os.kill(leaf_pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.01)
-        else:
-            pytest.fail(f"Stalled grandchild PID {leaf_pid} still present after 7.5s")
+        self._assert_leaf_exited(proc_stall.stdout, leaf_pid)
 
-    def test_wrap_guest_timeout_compat32_nested_grandchild(self) -> None:
-        from simbox.iphone import _wrap_guest_timeout
-
-        # Multi-level grandchild `sh -c "sh -c 'sleep 12; echo leaked'"` is recursively killed
-        # in ~2-3s (well before 12s!) and never leaks output or holds stdout/stderr FDs open.
-        nested_cmd = "sh -c \"sh -c 'sleep 12; echo leaked'\""
-        wrapped_nested = _wrap_guest_timeout(nested_cmd, 1.0)
-        t1 = time.monotonic()
-        proc_nested = subprocess.run(
-            _bash_compat32_argv("-c", wrapped_nested),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
+    @staticmethod
+    def _term_yield_hook(tmp_path: Path) -> str:
+        # Simulate descheduling after every successful TERM.
+        hook_file = tmp_path / "term_yield_hook.bash"
+        hook_file.write_text(
+            "kill() {\n"
+            '  builtin kill "$@"\n'
+            "  local rc=$?\n"
+            '  if [[ "$1" == -TERM && $rc == 0 ]]; then\n'
+            "    printf 'term\\n' >> \"$TMPDIR/term_observed\"\n"
+            "    sleep 0.05\n"
+            "  fi\n"
+            '  return "$rc"\n'
+            "}\n",
+            encoding="utf-8",
         )
-        elapsed_nested = time.monotonic() - t1
+        return str(hook_file)
+
+    @pytest.mark.parametrize("yield_after_term", [False, True])
+    def test_wrap_guest_timeout_compat32_nested(
+        self, tmp_path: Path, yield_after_term: bool
+    ) -> None:
+        env = self._watchdog_env(tmp_path)
+        if yield_after_term:
+            env["BASH_ENV"] = self._term_yield_hook(tmp_path)
+        # Keep the sleep longer than the outer deadline so leaked pipes cannot pass silently.
+        nested_cmd = "sh -c \"sh -c 'sleep 30; echo leaked'\""
+        wrapped_nested = _wrap_guest_timeout(nested_cmd, 1.0)
+        proc_nested = self._run_watchdog(wrapped_nested, env)
+        if yield_after_term:
+            assert (tmp_path / "term_observed").exists()
+        assert "timed out after 1s" in proc_nested.stderr
         assert proc_nested.returncode == 124
         assert "leaked" not in proc_nested.stdout
-        assert elapsed_nested < 7.5, f"nested grandchild hung for {elapsed_nested:.2f}s"
+
+    def test_wrap_guest_timeout_compat32_cancel(self, tmp_path: Path) -> None:
+        env_yield = self._watchdog_env(tmp_path)
+        env_yield["BASH_ENV"] = self._term_yield_hook(tmp_path)
+        ready_marker = tmp_path / "cancel_ready"
+        inner_cancel = 'printf ready > "$TMPDIR/cancel_ready"; sleep 30; echo leaked'
+        cancel_cmd = f"sh -c {shlex.quote(f'sh -c {shlex.quote(inner_cancel)}')}"
+        wrapped_cancel = _wrap_guest_timeout(cancel_cmd, 10.0)
+        with self._watchdog_process(wrapped_cancel, env_yield) as cancel_proc:
+            wait_dl = time.monotonic() + 5.0
+            while not ready_marker.exists() and time.monotonic() < wait_dl:
+                time.sleep(0.02)
+            assert ready_marker.exists(), "nested child never started before cancel"
+            cancel_proc.terminate()
+            c_out, _c_err = cancel_proc.communicate(timeout=10)
+        assert (tmp_path / "term_observed").exists()
+        assert cancel_proc.returncode == 143
+        assert "leaked" not in c_out
+
+    @pytest.mark.parametrize("stage", ["mid-resume", "post-resume"])
+    @pytest.mark.parametrize("ignore_term", [False, True])
+    def test_wrap_guest_timeout_compat32_cancel_during_teardown(
+        self, tmp_path: Path, stage: str, ignore_term: bool
+    ) -> None:
+        # Hold the watchdog after resuming the root or the leaf, even when both exit
+        # immediately. Only the wrapper forwarding TERM to the watchdog opens the gate.
+        resume_hook = tmp_path / "resume_cancel_hook.bash"
+        resume_hook.write_text(
+            r"""
+kill() {
+    builtin kill "$@"
+    local rc=$?
+    if [[ $rc == 0 && "$1" == -TERM && "$2" == "$_sbx_wd" ]]; then
+        : > "$TMPDIR/cancelled"
+    elif [[ $rc == 0 && "$1" == -CONT && ! -f "$TMPDIR/ready" ]]; then
+        printf '%s\n' "$2" >> "$TMPDIR/resumes"
+        if [[ "$STAGE" == mid-resume && "$2" == "$_sbx_pid" ]] ||
+           [[ "$STAGE" == post-resume && "$2" != "$_sbx_pid" ]]; then
+            : > "$TMPDIR/ready"
+            local deadline=$((SECONDS + 12))
+            while [[ ! -f "$TMPDIR/cancelled" && $SECONDS -lt $deadline ]]; do
+                sleep 0.02
+            done
+            [[ -f "$TMPDIR/cancelled" ]] || : > "$TMPDIR/gate_expired"
+        fi
+    fi
+    return "$rc"
+}
+""",
+            encoding="utf-8",
+        )
+        case_env = {
+            **self._watchdog_env(tmp_path),
+            "BASH_ENV": str(resume_hook),
+            "STAGE": stage,
+        }
+        leaf_script = (
+            "trap '' TERM; " if ignore_term else ""
+        ) + 'printf "%s\\n" "$$" > "$TMPDIR/leaf"; printf "leaf %s\\n" "$$"; exec sleep 15'
+        wd_cmd = f"sh -c {shlex.quote(leaf_script)}; echo leaked"
+        with self._watchdog_process(_wrap_guest_timeout(wd_cmd, 1.0), case_env) as wd_proc:
+            ready = tmp_path / "ready"
+            deadline = time.monotonic() + 5.0
+            while not ready.exists() and wd_proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), f"watchdog never reached {stage}"
+            leaf_pid = int((tmp_path / "leaf").read_text(encoding="utf-8").strip())
+            resumed = (tmp_path / "resumes").read_text(encoding="utf-8").splitlines()
+            root_pid = int(resumed[0])
+            assert root_pid != leaf_pid
+            assert (str(leaf_pid) in resumed) == (stage == "post-resume")
+            # The root is the wrapper's own child, which the wrapper waits for.
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    os.kill(root_pid, 0)
+                except ProcessLookupError:
+                    break
+                if time.monotonic() >= deadline:
+                    pytest.fail("watchdog wrapper did not reap the guest root")
+                time.sleep(0.02)
+            wd_proc.terminate()
+            wd_out, _wd_err = wd_proc.communicate(timeout=6)
+            assert not (tmp_path / "gate_expired").exists()
+            assert (tmp_path / "cancelled").exists()
+            assert wd_proc.returncode == 143
+            assert "leaked" not in wd_out
+            self._assert_leaf_exited(wd_out, leaf_pid)
+
+    @pytest.mark.parametrize("fb_mode", ["ps_only", "pkill_only"])
+    @pytest.mark.parametrize("ignore_term", [False, True])
+    def test_wrap_guest_timeout_compat32_fallback(
+        self, tmp_path: Path, fb_mode: str, ignore_term: bool
+    ) -> None:
+        # Fallback path regression: without `pgrep` (both `ps`-only and `pkill`-only PATH),
+        # normal and TERM-ignoring children are cleanly killed (never left stopped in state T
+        # or leaking output). Resolve tools strictly from fixed system directories.
+        fb_bins = tmp_path / f"fb_bins_{fb_mode}"
+        fb_bins.mkdir()
+        req_bins = ["bash", "sh", "sleep", "rm", "mktemp"]
+        if fb_mode == "ps_only":
+            req_bins.append("ps")
+        else:
+            req_bins.append("pkill")
+        resolved_bins = {b: _resolve_system_tool(b) for b in req_bins}
+        missing_bins = [b for b, target in resolved_bins.items() if target is None]
+        if missing_bins:
+            pytest.skip(
+                f"Missing required system tools for {fb_mode} fallback check: "
+                f"{', '.join(missing_bins)}"
+            )
+        for b, target in resolved_bins.items():
+            assert target is not None
+            (fb_bins / b).symlink_to(target)
+        fb_env = {**self._watchdog_env(tmp_path), "PATH": str(fb_bins)}
+        leaf_file = tmp_path / f"leaf_{fb_mode}_{ignore_term}"
+        child_script = (
+            ("trap '' TERM; " if ignore_term else "")
+            + 'printf "%s\\n" "$$" > "$TMPDIR/'
+            + leaf_file.name
+            + '"; printf "leaf %s\\n" "$$"; exec sleep 15'
+        )
+        fb_cmd = f"sh -c {shlex.quote(child_script)}; echo leaked"
+        with self._watchdog_process(_wrap_guest_timeout(fb_cmd, 1.0), fb_env) as fb_proc:
+            fb_out, fb_err = fb_proc.communicate(timeout=8)
+            assert fb_proc.returncode == 124
+            assert "leaked" not in fb_out
+            assert "timed out" in fb_err
+            assert leaf_file.exists()
+            fb_leaf_pid = int(leaf_file.read_text(encoding="utf-8").strip())
+            self._assert_leaf_exited(fb_out, fb_leaf_pid)
 
     def test_wrap_guest_timeout_compat32_bad_tmpdir(self, tmp_path: Path) -> None:
-        from simbox.iphone import _wrap_guest_timeout
-
-        # Bad TMPDIR falls back to /tmp and still returns exit 124 well before 12s.
-        env_bad_tmp = dict(os.environ)
-        env_bad_tmp["TMPDIR"] = str(tmp_path / "nonexistent_tmpdir_does_not_exist")
-        wrapped_bad_tmp = _wrap_guest_timeout("sleep 12", 1.0)
-        t2 = time.monotonic()
-        proc_bad_tmp = subprocess.run(
-            _bash_compat32_argv("-c", wrapped_bad_tmp),
-            capture_output=True,
-            text=True,
-            env=env_bad_tmp,
-            timeout=15,
-            check=False,
-        )
-        elapsed_bad_tmp = time.monotonic() - t2
+        # Bad TMPDIR falls back to /tmp and still returns exit 124 on timeout.
+        env_bad_tmp = {
+            **self._watchdog_env(tmp_path),
+            "TMPDIR": str(tmp_path / "nonexistent_tmpdir_does_not_exist"),
+        }
+        wrapped_bad_tmp = _wrap_guest_timeout("sleep 30", 1.0)
+        proc_bad_tmp = self._run_watchdog(wrapped_bad_tmp, env_bad_tmp)
         assert proc_bad_tmp.returncode == 124
-        assert elapsed_bad_tmp < 7.5
+        assert "timed out after 1s" in proc_bad_tmp.stderr
 
     def test_iphone_duo_displays_posture_screenshot_fallback_all_and_open_ui(
         self, tmp_path: Path

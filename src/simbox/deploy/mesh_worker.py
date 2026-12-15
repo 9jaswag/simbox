@@ -88,11 +88,15 @@ from simbox.fabric.models import (
     DriverActionResult,
     NodeCapabilityManifest,
     NodeStatus,
+    StepKind,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    BootPinUnsupported,
     DriverRegistry,
     SimboxDriver,
+    call_driver_boot_device,
+    call_driver_stop_device,
     host_cpu_cores,
     host_memory_gb,
     merge_labels,
@@ -118,6 +122,9 @@ _BACKEND_PREFERENCE: tuple[BackendKind, ...] = (
     BackendKind.MAC_NATIVE,
     BackendKind.LINUX_X86SIM,
     BackendKind.LINUX_KVM_VM,
+    BackendKind.ANDROID,
+    BackendKind.MAC_TART_VM,
+    BackendKind.PHYSICAL_IOS,
 )
 _BACKEND_RANK: dict[BackendKind, int] = {b: i for i, b in enumerate(_BACKEND_PREFERENCE)}
 _JOURNAL_STATES: frozenset[str] = frozenset({"running", "completed", "failed", "uncertain"})
@@ -147,11 +154,23 @@ _SAFE_PASSTHROUGH_ENV_PREFIXES: tuple[str, ...] = ("XDG_", "SWIFT_")
 _SENSITIVE_ENV_SUBSTRINGS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY")
 
 
+_NON_INSTALLABLE_BACKENDS: frozenset[BackendKind] = frozenset({BackendKind.MAC_TART_VM})
+
+
 def compute_worker_mesh_features(
-    *, allow_remote_exec: bool = False, exec_root: Path | None = None
+    *,
+    allow_remote_exec: bool = False,
+    exec_root: Path | None = None,
+    backend: BackendKind | None = None,
 ) -> tuple[str, ...]:
-    """Return canonical mesh feature flags advertised by this worker."""
-    features = ["cas-install"]
+    """Return canonical mesh feature flags advertised by this worker.
+
+    Omits ``cas-install`` for backends whose ``install_app()`` is unsupported
+    (such as ``mac-tart-vm``).
+    """
+    features: list[str] = []
+    if backend is None or backend not in _NON_INSTALLABLE_BACKENDS:
+        features.append("cas-install")
     if allow_remote_exec and exec_root is not None:
         features.append("run-step")
     return validate_mesh_features(features)
@@ -1523,6 +1542,7 @@ def execute_mesh_job(
     allow_remote_exec: bool = False,
     exec_root: Path | None = None,
     defer_artifact_upload: bool = False,
+    supported_steps: Sequence[StepKind] | None = None,
 ) -> MeshJobResult:
     """Execute one allowlisted ``MeshJobRequest`` against ``driver`` and return a result."""
     if not isinstance(request, MeshJobRequest) or request.op not in VALID_MESH_OPS:
@@ -1560,13 +1580,25 @@ def execute_mesh_job(
         if op == "boot_device":
             return _from_action(
                 op,
-                driver.boot_device(
-                    params["device_name"], preset=params.get("preset"), dry_run=params["dry_run"]
+                call_driver_boot_device(
+                    driver,
+                    params["device_name"],
+                    preset=params.get("preset"),
+                    dry_run=params["dry_run"],
+                    expected_uuid=params.get("expected_uuid"),
+                    expected_device_path=params.get("expected_device_path"),
                 ),
             )
         if op == "stop_device":
             return _from_action(
-                op, driver.stop_device(params["device_name"], dry_run=params["dry_run"])
+                op,
+                call_driver_stop_device(
+                    driver,
+                    params["device_name"],
+                    dry_run=params["dry_run"],
+                    by_uuid=params.get("by_uuid"),
+                    allow_ambiguous_cli=params.get("allow_ambiguous_cli"),
+                ),
             )
         if op == "launch_app":
             return _from_action(
@@ -1721,6 +1753,20 @@ def execute_mesh_job(
                     hint="Start 'simbox join' with explicit --allow-remote-exec --exec-root <dir>.",
                 )
             check_mandatory_step_provenance(params["step_kind"], driver.provenance)
+            requested_step = StepKind(params["step_kind"])
+            if supported_steps is not None:
+                allowed_steps = tuple(supported_steps)
+            else:
+                allowed_steps = driver.probe_capabilities(
+                    node_id=clean_id, labels=clean_labels
+                ).supported_steps
+            if requested_step not in allowed_steps:
+                supported = ", ".join(s.value for s in allowed_steps)
+                raise FabricError(
+                    f"Mesh worker {clean_id!r} ({driver.backend.value}) does not support "
+                    f"step {requested_step.value!r} (supported steps: {supported or 'none'})",
+                    hint="Route this step to a worker advertising the required step kind.",
+                )
             resolved_root = exec_root.resolve(strict=True)
             rel_cwd = validate_relative_exec_path(
                 params.get("cwd", "."), field_name="cwd", allow_dot=True
@@ -1822,6 +1868,9 @@ def execute_mesh_job(
             detail=msg,
             error=msg,
             error_type=type(exc).__name__,
+            data={"did_transition": False, "rollback_unauthorized": True}
+            if op == "boot_device" and isinstance(exc, BootPinUnsupported)
+            else {},
         )
     raise FabricError(f"Unsupported mesh operation {op!r}")
 
@@ -2151,7 +2200,7 @@ def pair_mesh_worker(
     clean_features = (
         validate_mesh_features(mesh_features)
         if mesh_features is not None
-        else compute_worker_mesh_features()
+        else compute_worker_mesh_features(backend=manifest.backend)
     )
     explicit_id = validate_fabric_slug(node_id, "node_id") if node_id is not None else None
     req_id = (
@@ -2696,6 +2745,7 @@ def _execute_leased_with_journal(
     paths: SimboxPaths | None = None,
     allow_remote_exec: bool = False,
     exec_root: Path | None = None,
+    supported_steps: Sequence[StepKind] | None = None,
 ) -> tuple[_WorkerOpEntry | None, Exception | None]:
     if not isinstance(raw_job, Mapping):
         logger.warning("Ignoring malformed non-object leased mesh job")
@@ -2841,6 +2891,7 @@ def _execute_leased_with_journal(
             allow_remote_exec=allow_remote_exec,
             exec_root=exec_root,
             defer_artifact_upload=True,
+            supported_steps=supported_steps,
         ),
     )
     exec_ms = sanitize_optional_timing_ms((time.monotonic() - started) * 1000.0)
@@ -2906,7 +2957,9 @@ def serve_mesh_worker(
     if allow_remote_exec and resolved_exec_root is None:
         raise FabricError("allow_remote_exec=True requires an explicit exec_root directory")
     advertised_features = compute_worker_mesh_features(
-        allow_remote_exec=allow_remote_exec, exec_root=resolved_exec_root
+        allow_remote_exec=allow_remote_exec,
+        exec_root=resolved_exec_root,
+        backend=driver.backend,
     )
     explicit_session = validate_session_id(session_id) if session_id is not None else None
     refresh_interval = validate_mesh_timeout(
@@ -3094,6 +3147,7 @@ def serve_mesh_worker(
                 paths=paths,
                 allow_remote_exec=allow_remote_exec,
                 exec_root=resolved_exec_root,
+                supported_steps=manifest.supported_steps,
             )
             if finished_entry is None:
                 if once:
@@ -3161,7 +3215,9 @@ def run_mesh_worker(
             labels=config.labels,
         )
         advertised_features = compute_worker_mesh_features(
-            allow_remote_exec=config.allow_remote_exec, exec_root=config.exec_root
+            allow_remote_exec=config.allow_remote_exec,
+            exec_root=config.exec_root,
+            backend=driver.backend,
         )
         record = pair_mesh_worker(
             paths,
@@ -3204,7 +3260,9 @@ def run_mesh_worker(
         "labels": list(normalized.labels),
         "mesh_features": list(
             compute_worker_mesh_features(
-                allow_remote_exec=config.allow_remote_exec, exec_root=config.exec_root
+                allow_remote_exec=config.allow_remote_exec,
+                exec_root=config.exec_root,
+                backend=driver.backend,
             )
         ),
         "resumed": config.resume,

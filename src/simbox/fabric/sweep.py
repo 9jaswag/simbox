@@ -46,6 +46,7 @@ from simbox.fabric.models import (
     SimboxProjectSpec,
     StepKind,
     SweepAxisSpec,
+    is_uuid_identifier,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -53,7 +54,13 @@ from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
     SweepCapableDriver,
+    call_driver_boot_device,
+    call_driver_stop_device,
+    extract_verified_result_device_path,
+    extract_verified_result_uuid,
+    reconcile_boot_cleanup,
     reconcile_boot_ownership,
+    resolve_boot_evidence,
     sanitize_detail,
     sanitize_json_data,
     sanitize_warning,
@@ -68,7 +75,7 @@ from simbox.fabric.protocol import (
     validate_ui_locale,
     validate_ui_posture,
 )
-from simbox.fabric.router import PolicyRouter
+from simbox.fabric.router import PolicyRouter, parse_runtime_token
 from simbox.fabric.runner import (
     apply_spec_policies_to_manifests,
     discover_fabric_executors,
@@ -103,6 +110,21 @@ _MAX_A11Y_VISITS = _MAX_A11Y_ELEMENTS * 4
 _A11Y_CHILD_KEYS: tuple[str, ...] = ("children", "elements", "subviews")
 
 VALID_SWEEP_AXES: frozenset[str] = frozenset({"posture", "appearance", "dynamic_type", "locale"})
+
+# Match topology's strict device backend pins without cross-module private imports.
+_STRICT_SWEEP_BACKENDS: frozenset[BackendKind] = frozenset(
+    {
+        BackendKind.PHYSICAL_IOS,
+        BackendKind.MAC_TART_VM,
+        BackendKind.ANDROID,
+    }
+)
+_UUID_ADDRESSED_CLEANUP_BACKENDS: frozenset[BackendKind] = frozenset(
+    {
+        BackendKind.LINUX_X86SIM,
+        BackendKind.MAC_NATIVE,
+    }
+)
 
 VALID_A11Y_VIOLATION_KINDS: frozenset[str] = frozenset(
     {
@@ -200,7 +222,17 @@ class SweepCell:
         clean_id = validate_fabric_slug(self.cell_id, "SweepCell.cell_id")
         clean_dev = validate_driver_device_name(self.device)
         clean_plat = validate_fabric_slug(self.platform, "SweepCell.platform")
-        clean_preset = validate_driver_preset(self.preset)
+        if self.preferred_backend is not None and not isinstance(
+            self.preferred_backend, BackendKind
+        ):
+            raise FabricError(
+                "SweepCell.preferred_backend must be BackendKind or None, "
+                f"got {type(self.preferred_backend).__name__}"
+            )
+        clean_preset = validate_driver_preset(
+            self.preset,
+            allow_oci_ref=self.preferred_backend is BackendKind.MAC_TART_VM,
+        )
         clean_posture = validate_ui_posture(self.posture)
         if clean_posture == "both":
             raise FabricError(
@@ -209,13 +241,6 @@ class SweepCell:
         clean_appearance = validate_ui_appearance(self.appearance)
         clean_dt = validate_dynamic_type(self.dynamic_type)
         clean_locale = validate_ui_locale(self.locale)
-        if self.preferred_backend is not None and not isinstance(
-            self.preferred_backend, BackendKind
-        ):
-            raise FabricError(
-                "SweepCell.preferred_backend must be BackendKind or None, "
-                f"got {type(self.preferred_backend).__name__}"
-            )
         object.__setattr__(self, "cell_id", clean_id)
         object.__setattr__(self, "device", clean_dev)
         object.__setattr__(self, "platform", clean_plat)
@@ -283,6 +308,7 @@ class SweepPlan:
     always_write_trace: bool = False
     spec_toml_text: str | None = None
     timeout_seconds: float = DEFAULT_SWEEP_TIMEOUT_SECONDS
+    preset_backend: BackendKind | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         clean_name = validate_fabric_slug(self.name, "SweepPlan.name")
@@ -299,7 +325,19 @@ class SweepPlan:
         )
         clean_devices = _dedupe_tuple(tuple(validate_driver_device_name(d) for d in self.devices))
         clean_plat = validate_fabric_slug(self.platform, "SweepPlan.platform")
-        clean_preset = validate_driver_preset(self.preset)
+        clean_preset_backend: BackendKind | None = None
+        if self.preset_backend is not None:
+            if not isinstance(self.preset_backend, BackendKind):
+                raise FabricError(
+                    "SweepPlan.preset_backend must be a BackendKind or None, "
+                    f"got {type(self.preset_backend).__name__}"
+                )
+            clean_preset_backend = self.preset_backend
+        allow_plan_oci_preset = clean_preset_backend is BackendKind.MAC_TART_VM or (
+            bool(self.preferred_backends)
+            and all(b is BackendKind.MAC_TART_VM for b in self.preferred_backends)
+        )
+        clean_preset = validate_driver_preset(self.preset, allow_oci_ref=allow_plan_oci_preset)
         clean_runtime: str | None = None
         if self.runtime is not None:
             if (
@@ -495,6 +533,7 @@ class SweepPlan:
         object.__setattr__(self, "min_touch_target_pt", clean_touch_min)
         object.__setattr__(self, "settle_seconds", clean_settle)
         object.__setattr__(self, "target_node_id", clean_target)
+        object.__setattr__(self, "preset_backend", clean_preset_backend)
         object.__setattr__(self, "required_labels", clean_labels)
         object.__setattr__(self, "timeout_seconds", clean_timeout)
 
@@ -825,6 +864,9 @@ def sweep_plan_from_spec(
         dry_run=dry_run,
         target_node_id=target_node_id,
         preferred_backends=preferred_backends,
+        preset_backend=(
+            first_dev.backend if default_preset is None and first_dev is not None else None
+        ),
         required_labels=required_labels,
         trace_out=trace_out,
         always_write_trace=always_write_trace,
@@ -900,7 +942,22 @@ def expand_sweep_matrix(
             runtime = dspec.runtime
         else:
             runtime = plan.runtime
-        preferred_backend = dspec.backend if dspec is not None else None
+        tart_only_plan = bool(plan.preferred_backends) and all(
+            b is BackendKind.MAC_TART_VM for b in plan.preferred_backends
+        )
+        preset_is_oci_source = isinstance(preset, str) and "/" in preset
+        preferred_backend = (
+            dspec.backend
+            if dspec is not None
+            else (
+                BackendKind.MAC_TART_VM
+                if (
+                    plan.preset_backend is BackendKind.MAC_TART_VM
+                    or (tart_only_plan and preset_is_oci_source)
+                )
+                else None
+            )
+        )
         for posture in postures:
             for appearance in appearances:
                 for dynamic_type in dynamic_types:
@@ -1578,7 +1635,8 @@ def _setup_device_group(
     resolved_artifact_id: str | None,
     store: ArtifactStore,
     tmp_root: Path,
-    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str]],
+    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str, bool]],
+    workload_targets: dict[tuple[str, str], str] | None = None,
 ) -> str | None:
     """Ensure, boot, and optionally install the app once for a ``(node_id, device)`` group."""
     node_id = manifest.node_id
@@ -1593,11 +1651,15 @@ def _setup_device_group(
 
     # 1. Ensure device
     created_by_ensure = False
+    ensured_uuid: str | None = None
+    ensured_device_path: str | None = None
     try:
         ens_res = driver.ensure_device(dev_spec)
         if not ens_res.ok:
             return ens_res.detail or f"ensure_device failed for {dev_name!r} on {node_id}"
         created_by_ensure = ens_res.data.get("created") is True
+        ensured_uuid = extract_verified_result_uuid(ens_res)
+        ensured_device_path = extract_verified_result_device_path(ens_res)
     except (SimboxError, OSError, ValueError) as exc:
         return _err_text(exc)
 
@@ -1607,35 +1669,60 @@ def _setup_device_group(
         with contextlib.suppress(AttributeError, TypeError):
             driver_any.last_boot_transition = None
     try:
-        if isinstance(driver, RemoteMeshDriver):
-            boot_res = driver.boot_device(
-                dev_name, preset=first_cell.preset, timeout=plan.timeout_seconds
-            )
-        else:
-            boot_res = driver.boot_device(dev_name, preset=first_cell.preset)
-    except BaseException as boot_exc:
-        started, _, _, _ = _reconcile_sweep_boot_ownership(
+        boot_res = call_driver_boot_device(
             driver,
+            dev_name,
+            preset=first_cell.preset,
+            timeout=plan.timeout_seconds if isinstance(driver, RemoteMeshDriver) else None,
+            expected_uuid=ensured_uuid,
+            expected_device_path=ensured_device_path,
+        )
+    except BaseException as boot_exc:
+        started, _, _, _, verified_uuid = reconcile_boot_cleanup(
+            driver,
+            ensure_res=ens_res,
             boot_res=None,
             boot_exc=boot_exc,
             created_by_ensure=created_by_ensure,
         )
         if started:
-            booted_by_sweep[(node_id, dev_name)] = (driver, dev_name)
+            stop_target = verified_uuid or dev_name
+            booted_by_sweep[(node_id, dev_name)] = (driver, stop_target, verified_uuid is not None)
         if isinstance(boot_exc, (SimboxError, OSError, ValueError)):
             return _err_text(boot_exc)
         raise
 
-    started, _, _, _ = _reconcile_sweep_boot_ownership(
+    evidence = resolve_boot_evidence(
         driver,
         boot_res=boot_res,
-        boot_exc=None,
+        ensure_res=ens_res,
         created_by_ensure=created_by_ensure,
+        expected_uuid=ensured_uuid,
     )
+    started, _, boot_uncertain, _ = evidence.ownership
+    verified_uuid = evidence.verified_uuid
+    if boot_uncertain:
+        extra_detail = f" ({boot_res.detail})" if (not boot_res.ok and boot_res.detail) else ""
+        return (
+            f"boot_device reported uncertain or conflicting identity for "
+            f"{dev_name!r} on {node_id}{extra_detail}"
+        )
     if started:
-        booted_by_sweep[(node_id, dev_name)] = (driver, dev_name)
+        stop_target = verified_uuid or dev_name
+        booted_by_sweep[(node_id, dev_name)] = (driver, stop_target, verified_uuid is not None)
+    if evidence.unready:
+        return "The simulator did not reach home."
     if not boot_res.ok:
         return boot_res.detail or f"boot_device failed for {dev_name!r} on {node_id}"
+
+    workload_uuid = verified_uuid or ensured_uuid
+    workload_target = (
+        workload_uuid
+        if manifest.backend is BackendKind.MAC_NATIVE and workload_uuid is not None
+        else dev_name
+    )
+    if workload_targets is not None:
+        workload_targets[(node_id, dev_name)] = workload_target
 
     # 3. Install app if provided
     if resolved_artifact_id is None and plan.app_path is None:
@@ -1645,7 +1732,7 @@ def _setup_device_group(
             if resolved_artifact_id is None:
                 raise FabricError("Remote mesh sweep install requires a CAS artifact_id")
             inst_res = driver.install_artifact(
-                dev_name,
+                workload_target,
                 resolved_artifact_id,
                 store=store,
                 timeout=plan.timeout_seconds,
@@ -1655,9 +1742,13 @@ def _setup_device_group(
             inst_dir = tmp_root / slug
             inst_dir.mkdir(parents=True, exist_ok=True)
             materialized = materialize_artifact_for_install(store, resolved_artifact_id, inst_dir)
-            inst_res = driver.install_app(dev_name, materialized, timeout=plan.timeout_seconds)
+            inst_res = driver.install_app(
+                workload_target, materialized, timeout=plan.timeout_seconds
+            )
         elif plan.app_path is not None:
-            inst_res = driver.install_app(dev_name, plan.app_path, timeout=plan.timeout_seconds)
+            inst_res = driver.install_app(
+                workload_target, plan.app_path, timeout=plan.timeout_seconds
+            )
         else:
             return None
         if not inst_res.ok:
@@ -1676,14 +1767,18 @@ def _evaluate_cell_accessibility(
     shot_dims: tuple[int, int],
     shot_data: Mapping[str, Any],
     cell_warnings: list[str],
+    device_target: str | None = None,
 ) -> tuple[A11yAuditReport, str | None, tuple[Path, list[dict[str, Any]]] | None]:
     """Capture and audit the accessibility tree for one cell without mutating baselines on disk.
 
     Returns ``(report, failure_msg, pending_a11y_baseline)``.
     """
+    effective_target = device_target or cell.device
     if isinstance(driver, SweepCapableDriver):
         try:
-            a11y_res = driver.capture_accessibility_tree(cell.device, timeout=plan.timeout_seconds)
+            a11y_res = driver.capture_accessibility_tree(
+                effective_target, timeout=plan.timeout_seconds
+            )
         except (SimboxError, OSError, ValueError) as exc:
             a11y_res = DriverActionResult(
                 ok=False,
@@ -1876,8 +1971,10 @@ def _execute_sweep_cell(
     baseline_shots_by_cell_id: dict[str, bytes],
     diff_pngs_by_cell_id: dict[str, bytes],
     logs_by_cell_id: dict[str, str],
+    device_target: str | None = None,
 ) -> SweepCellResult:
     """Configure UI axes, launch, capture screenshot/a11y, and diff one sweep cell."""
+    effective_target = device_target or cell.device
     cell_t0 = time.monotonic()
     cell_warnings: list[str] = []
     applied_axes: dict[str, str] = {}
@@ -1894,7 +1991,7 @@ def _execute_sweep_cell(
         if isinstance(driver, SweepCapableDriver):
             try:
                 ui_res = driver.configure_ui(
-                    cell.device,
+                    effective_target,
                     posture=cell.posture if "posture" in effective_requested_axes else None,
                     appearance=(
                         cell.appearance if "appearance" in effective_requested_axes else None
@@ -1982,7 +2079,7 @@ def _execute_sweep_cell(
     if isinstance(driver, AppTerminateCapableDriver):
         with contextlib.suppress(SimboxError, OSError, ValueError):
             term_res = driver.terminate_app(
-                cell.device, bundle_id, timeout=min(plan.timeout_seconds, 30.0)
+                effective_target, bundle_id, timeout=min(plan.timeout_seconds, 30.0)
             )
             if term_res.ok:
                 launch_mode = "cold"
@@ -1991,7 +2088,7 @@ def _execute_sweep_cell(
     try:
         l_t0 = time.monotonic()
         launch_res = driver.launch_app(
-            cell.device,
+            effective_target,
             bundle_id,
             args=plan.launch_args,
             timeout=plan.timeout_seconds,
@@ -2041,7 +2138,7 @@ def _execute_sweep_cell(
     # 3. Capture & decode-validate screenshot PNG
     shot_path = tmp_root / f"{cell.cell_id}.png"
     try:
-        shot_res = driver.screenshot(cell.device, shot_path, timeout=plan.timeout_seconds)
+        shot_res = driver.screenshot(effective_target, shot_path, timeout=plan.timeout_seconds)
         if not shot_res.ok:
             raise FabricError(shot_res.detail or "screenshot failed")
         png_bytes = read_bounded_regular_bytes(shot_path, MAX_PNG_FILE_BYTES)
@@ -2138,6 +2235,7 @@ def _execute_sweep_cell(
             shot_dims=(parsed_png.width, parsed_png.height),
             shot_data=shot_res.data,
             cell_warnings=cell_warnings,
+            device_target=effective_target,
         )
         if a11y_failure is not None:
             cell_ok = False
@@ -2241,12 +2339,30 @@ def _execute_sweep_cell(
 
 
 def _cleanup_booted_devices(
-    booted_by_sweep: Mapping[tuple[str, str], tuple[SimboxDriver, str]],
+    booted_by_sweep: Mapping[
+        tuple[str, str], tuple[SimboxDriver, str, bool] | tuple[SimboxDriver, str]
+    ],
 ) -> tuple[str, ...]:
     warnings: list[str] = []
-    for (node_id, dev_name), (driver, target_name) in booted_by_sweep.items():
+    for (node_id, dev_name), entry in booted_by_sweep.items():
+        if len(entry) == 3:
+            driver, target_name, stop_by_uuid = entry
+        else:
+            driver, target_name = entry
+            stop_by_uuid = is_uuid_identifier(target_name) and target_name != dev_name
+        driver_backend = getattr(driver, "backend", None)
+        if not stop_by_uuid and driver_backend in _UUID_ADDRESSED_CLEANUP_BACKENDS:
+            warnings.append(
+                sanitize_warning(
+                    f"Skipping cleanup stop for {dev_name!r} on {node_id}: boot did not "
+                    "confirm a verified simulator UUID; stop the device manually if still running."
+                )
+            )
+            continue
         try:
-            stop_res = driver.stop_device(target_name)
+            stop_res = call_driver_stop_device(
+                driver, target_name, by_uuid=stop_by_uuid, allow_ambiguous_cli=False
+            )
             if not stop_res.ok:
                 warnings.append(
                     sanitize_warning(f"Failed to stop {dev_name!r} on {node_id}: {stop_res.detail}")
@@ -2480,11 +2596,25 @@ def run_visual_sweep(
                     f"Target node {plan.target_node_id!r} not found in discovered fabric nodes",
                     hint="Inspect nodes with 'simbox fabric nodes' or 'simbox mesh nodes'.",
                 )
+        req_rt_parsed = parse_runtime_token(cell.runtime) if cell.runtime is not None else None
         req = RouteRequirements(
             step=StepKind.SWEEP,
             platform=cell.platform,
             runtime=cell.runtime,
+            source_preset=(
+                cell.preset
+                if (
+                    cell.preferred_backend is BackendKind.MAC_TART_VM
+                    and (req_rt_parsed is None or req_rt_parsed.normalized != "macos")
+                )
+                else None
+            ),
             preferred_backends=preferred,
+            required_backends=(
+                (cell.preferred_backend,)
+                if cell.preferred_backend in _STRICT_SWEEP_BACKENDS
+                else ()
+            ),
             required_labels=plan.required_labels,
         )
         try:
@@ -2585,7 +2715,8 @@ def run_visual_sweep(
     baseline_shots_by_cell_id: dict[str, bytes] = {}
     diff_pngs_by_cell_id: dict[str, bytes] = {}
     logs_by_cell_id: dict[str, str] = {}
-    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str]] = {}
+    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str, bool]] = {}
+    workload_targets: dict[tuple[str, str], str] = {}
     cleanup_warnings: tuple[str, ...] = ()
 
     work_root = paths.home / "sweep-work"
@@ -2608,6 +2739,7 @@ def run_visual_sweep(
                     store=store,
                     tmp_root=tmp_root,
                     booted_by_sweep=booted_by_sweep,
+                    workload_targets=workload_targets,
                 )
                 if setup_err is not None:
                     safe_err = sanitize_detail(setup_err)
@@ -2625,6 +2757,9 @@ def run_visual_sweep(
                         logs_by_cell_id[cell.cell_id] = safe_err
                     continue
 
+                group_device_target = workload_targets.get(
+                    (manifest.node_id, first_cell.device), first_cell.device
+                )
                 for cell in group_cells:
                     cell_start = time.monotonic()
                     try:
@@ -2639,6 +2774,7 @@ def run_visual_sweep(
                             baseline_shots_by_cell_id=baseline_shots_by_cell_id,
                             diff_pngs_by_cell_id=diff_pngs_by_cell_id,
                             logs_by_cell_id=logs_by_cell_id,
+                            device_target=group_device_target,
                         )
                     except (SimboxError, OSError, ValueError) as exc:
                         safe_err = sanitize_detail(_err_text(exc))
@@ -2653,7 +2789,12 @@ def run_visual_sweep(
                             duration_ms=_elapsed_ms(cell_start),
                             detail=safe_err,
                         )
-    finally:
+    except BaseException as exc:
+        if not plan.keep_running:
+            for warning in _cleanup_booted_devices(booted_by_sweep):
+                exc.add_note(warning)
+        raise
+    else:
         if not plan.keep_running:
             cleanup_warnings = _cleanup_booted_devices(booted_by_sweep)
 

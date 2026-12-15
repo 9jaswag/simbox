@@ -6,6 +6,7 @@ import base64
 import binascii
 import contextlib
 import errno
+import inspect
 import math
 import os
 import platform
@@ -16,11 +17,13 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import xml.parsers.expat
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
 
 from simbox.core.fs import (
@@ -42,7 +45,9 @@ from simbox.fabric.models import (
     HardwareProvenance,
     NodeCapabilityManifest,
     NodeStatus,
+    is_uuid_identifier,
     validate_fabric_slug,
+    validate_tart_oci_ref,
 )
 
 _PROC_MEMINFO = Path("/proc/meminfo")
@@ -304,10 +309,12 @@ def validate_driver_device_name(device_name: object) -> str:
     return validate_fabric_slug(device_name, "device_name")
 
 
-def validate_driver_preset(preset: object) -> str:
-    """Validate an optional device preset / model token."""
+def validate_driver_preset(preset: object, *, allow_oci_ref: bool = False) -> str:
+    """Validate an optional device preset / model token (or Tart OCI ref when opted in)."""
     if not isinstance(preset, str):
         raise FabricError(f"preset must be a string, got {type(preset).__name__}")
+    if allow_oci_ref and "/" in preset:
+        return validate_tart_oci_ref(preset, "preset")
     if not preset or "\x00" in preset or has_control_chars(preset) or has_surrogates(preset):
         raise FabricError(f"Invalid preset {preset!r}")
     if preset != preset.strip() or preset.startswith("-"):
@@ -1429,19 +1436,463 @@ def restore_contained_regular_files(
     return sorted(copied_rel), total_bytes
 
 
-def reconcile_boot_ownership(
+def _has_boot_transition_evidence(rec: Mapping[str, Any]) -> bool:
+    return (
+        "did_transition" in rec
+        or rec.get("already_booted") is True
+        or rec.get("started_by_us") is True
+    )
+
+
+def boot_operation_conflicts(op_id: object, record: object) -> bool:
+    """An explicitly scoped result cannot borrow another operation's transition."""
+    if not isinstance(op_id, str) or not op_id.strip():
+        return True
+    return isinstance(record, Mapping) and "op_id" in record and record["op_id"] != op_id
+
+
+def boot_scope_conflicts(data: Mapping[str, Any]) -> bool:
+    """Check driver operation IDs without treating a mesh job ID as a boot ID."""
+    if data.get("boot_op_id_conflict") is True:
+        return True
+    if "boot_op_id" not in data:
+        return False
+    op_id = data["boot_op_id"]
+    if boot_operation_conflicts(op_id, data.get("boot_transition")) or boot_operation_conflicts(
+        op_id, data.get("boot")
+    ):
+        return True
+    raw_mesh = data.get("mesh_op_id")
+    is_mesh_envelope = (
+        isinstance(raw_mesh, str) and bool(raw_mesh) and data.get("op_id") == raw_mesh
+    )
+    return (
+        "did_transition" in data and not is_mesh_envelope and boot_operation_conflicts(op_id, data)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class X86SimBootReport:
+    """Explicit identity and readiness from the driver wire format, without local path I/O."""
+
+    uuid: str | None
+    conflict: bool
+    unready: bool
+
+
+def inspect_x86sim_boot(data: Mapping[str, Any]) -> X86SimBootReport:
+    """Inspect the known boot records. Device labels are never UUID selectors."""
+    ids: set[str] = set()
+    conflict = boot_scope_conflicts(data)
+    unready = False
+    for key in (None, "boot", "boot_transition", "device", "simulator", "vm"):
+        record = data if key is None else data.get(key)
+        if not isinstance(record, Mapping):
+            continue
+        for field in ("udid", "device_uuid", "uuid", "id", "device_id"):
+            value = record.get(field)
+            if isinstance(value, str) and is_uuid_identifier(value.strip()):
+                ids.add(value.strip().lower())
+            elif field in ("device_uuid", "uuid") and value is not None:
+                conflict = True
+        state = record.get("state", "running")
+        if (
+            record.get("home", True) is not True
+            or record.get("reached_home", True) is not True
+            or record.get("hung", False) is not False
+            or record.get("running", True) is not True
+            or record.get("frozen", False) is not False
+            or record.get("ok", True) is not True
+            or not isinstance(state, str)
+            or state.strip().lower() not in {"running", "booted", "started", "warm"}
+        ):
+            unready = True
+    conflict = conflict or len(ids) > 1
+    return X86SimBootReport(None if conflict else next(iter(ids), None), conflict, unready)
+
+
+def _op_id_conflicts(rec: Mapping[str, Any], expected_op_id: str) -> bool:
+    return boot_operation_conflicts(expected_op_id, rec)
+
+
+def resolve_boot_transition_record(
+    driver: SimboxDriver,
+    *,
+    boot_res: DriverActionResult | None = None,
+    boot_exc: BaseException | None = None,
+) -> Mapping[str, Any] | None:
+    """Resolve the authoritative boot transition record for a specific boot operation.
+
+    Prefers operation-scoped transition evidence carried on ``boot_exc`` or ``boot_res``
+    (embedded ``boot_transition`` dict, ``driver.get_boot_transition(boot_op_id)``, matching
+    ``driver.last_boot_transition``, or inline ``did_transition`` in ``boot_res.data``) so
+    concurrent boots never misattribute ownership across operations. Rejects foreign
+    operation IDs on embedded or looked-up transition records, never borrows another
+    operation's ``last_boot_transition`` when an explicit ``boot_op_id`` is present, and
+    preserves legacy fallback to ``driver.last_boot_transition`` when no operation-scoped
+    metadata is carried.
+    """
+    if boot_exc is not None:
+        raw_exc_op_id = getattr(boot_exc, "boot_op_id", None)
+        if hasattr(boot_exc, "boot_op_id") and boot_operation_conflicts(raw_exc_op_id, None):
+            return {"did_transition": None, "_op_id_conflict": True}
+        exc_op_id = raw_exc_op_id if isinstance(raw_exc_op_id, str) and raw_exc_op_id else None
+        exc_rec = getattr(boot_exc, "boot_transition", None)
+        if isinstance(exc_rec, Mapping):
+            if exc_op_id is not None and _op_id_conflicts(exc_rec, exc_op_id):
+                return {"did_transition": None, "_op_id_conflict": True}
+            if _has_boot_transition_evidence(exc_rec):
+                return exc_rec
+        if exc_op_id is not None:
+            get_fn = getattr(driver, "get_boot_transition", None)
+            if callable(get_fn):
+                looked_up = get_fn(exc_op_id)
+                if isinstance(looked_up, Mapping):
+                    if _op_id_conflicts(looked_up, exc_op_id):
+                        return {"did_transition": None, "_op_id_conflict": True}
+                    if _has_boot_transition_evidence(looked_up):
+                        return looked_up
+            shared = getattr(driver, "last_boot_transition", None)
+            if (
+                isinstance(shared, Mapping)
+                and shared.get("op_id") == exc_op_id
+                and _has_boot_transition_evidence(shared)
+            ):
+                return shared
+            return None
+
+    if boot_res is not None:
+        res_data = boot_res.data
+        if res_data.get("boot_op_id_conflict") is True or boot_scope_conflicts(res_data):
+            return {"did_transition": None, "_op_id_conflict": True}
+        raw_res_op_id = res_data.get("boot_op_id")
+        res_op_id = raw_res_op_id if isinstance(raw_res_op_id, str) and raw_res_op_id else None
+        raw_mesh_op_id = res_data.get("mesh_op_id")
+        is_remote_transport_op = (
+            getattr(driver, "is_remote_mesh_driver", False) is True
+            and isinstance(raw_mesh_op_id, str)
+            and bool(raw_mesh_op_id)
+            and res_data.get("op_id") == raw_mesh_op_id
+        )
+        if is_remote_transport_op:
+            inline_copy: dict[str, Any] = dict(res_data)
+            inline_copy.pop("op_id", None)
+            inline_data: Mapping[str, Any] = inline_copy
+        else:
+            inline_data = res_data
+        if (
+            res_op_id is not None
+            and "did_transition" in inline_data
+            and _op_id_conflicts(inline_data, res_op_id)
+        ):
+            return {"did_transition": None, "_op_id_conflict": True}
+        nested_boot = res_data.get("boot")
+        if (
+            res_op_id is not None
+            and isinstance(nested_boot, Mapping)
+            and _op_id_conflicts(nested_boot, res_op_id)
+        ):
+            return {"did_transition": None, "_op_id_conflict": True}
+        res_rec = res_data.get("boot_transition")
+        if isinstance(res_rec, Mapping):
+            if res_op_id is not None and _op_id_conflicts(res_rec, res_op_id):
+                return {"did_transition": None, "_op_id_conflict": True}
+            if _has_boot_transition_evidence(res_rec):
+                return res_rec
+        if res_op_id is not None:
+            get_fn = getattr(driver, "get_boot_transition", None)
+            if callable(get_fn):
+                looked_up = get_fn(res_op_id)
+                if isinstance(looked_up, Mapping):
+                    if _op_id_conflicts(looked_up, res_op_id):
+                        return {"did_transition": None, "_op_id_conflict": True}
+                    if _has_boot_transition_evidence(looked_up):
+                        return looked_up
+            shared = getattr(driver, "last_boot_transition", None)
+            if (
+                isinstance(shared, Mapping)
+                and shared.get("op_id") == res_op_id
+                and _has_boot_transition_evidence(shared)
+            ):
+                return shared
+            if "did_transition" in inline_data:
+                if _op_id_conflicts(inline_data, res_op_id):
+                    return {"did_transition": None, "_op_id_conflict": True}
+                return inline_data
+            return None
+        if "did_transition" in inline_data:
+            return inline_data
+
+    shared = getattr(driver, "last_boot_transition", None)
+    if isinstance(shared, Mapping) and _has_boot_transition_evidence(shared):
+        return shared
+    return None
+
+
+def _forbids_stop_rollback(record: Mapping[str, Any]) -> bool:
+    """Return True when rollback via name-based ``stop_device`` is forbidden.
+
+    Applies to failed suspended resumes (where ``tart stop`` would discard saved VM state)
+    and live boots whose release publication succeeded or is inconclusive (where another
+    caller may have already adopted the running VM).
+    """
+    if record.get("published_live") is True or record.get("preserve_saved_state") is True:
+        return True
+    nested = record.get("boot_transition")
+    return isinstance(nested, Mapping) and (
+        nested.get("published_live") is True or nested.get("preserve_saved_state") is True
+    )
+
+
+def is_rollback_unauthorized(record: Mapping[str, Any]) -> bool:
+    """Return True when a driver explicitly withholds stop-rollback authority."""
+    if record.get("rollback_unauthorized") is True:
+        return True
+    nested = record.get("boot_transition")
+    return isinstance(nested, Mapping) and nested.get("rollback_unauthorized") is True
+
+
+def extract_verified_result_uuid(res: DriverActionResult | None) -> str | None:
+    """Extract a canonical lowercase UUID from a driver result; reject conflicting fields."""
+    if res is None or not isinstance(res.data, Mapping):
+        return None
+    found: set[str] = set()
+    for key in ("udid", "device_uuid", "device_id"):
+        raw = res.data.get(key)
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned and is_uuid_identifier(cleaned):
+                found.add(cleaned.lower())
+    if len(found) > 1:
+        raise FabricError(
+            f"Driver result for {res.action!r} reported conflicting device UUIDs: "
+            f"{', '.join(sorted(found))}"
+        )
+    if len(found) == 1:
+        return next(iter(found))
+    return None
+
+
+def validate_worker_device_path(raw: object, field_name: str = "device_path") -> str:
+    """Validate an absolute worker-side device path without trimming or sender ``~`` expansion."""
+    if isinstance(raw, Path):
+        text = str(raw)
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise FabricError(f"{field_name} must be a path string, got {type(raw).__name__}")
+    if not text:
+        raise FabricError(f"{field_name} must not be empty")
+    if len(text) > 4096:
+        raise FabricError(f"{field_name} exceeds maximum length of 4096 characters")
+    if "\x00" in text or has_control_chars(text) or has_surrogates(text):
+        raise FabricError(f"{field_name} contains invalid control, NUL, or surrogate characters")
+    if text != text.strip():
+        raise FabricError(f"{field_name} must not contain leading or trailing whitespace: {text!r}")
+    if text.startswith("~") or not text.startswith("/"):
+        raise FabricError(
+            f"{field_name} must be an absolute worker path without '~' expansion: {text!r}"
+        )
+    posix = PurePosixPath(text)
+    if ".." in posix.parts:
+        raise FabricError(f"{field_name} must not contain '..' path traversal segments")
+    return str(posix)
+
+
+def extract_verified_result_device_path(res: DriverActionResult | None) -> str | None:
+    """Extract and validate an explicitly published device folder path from ``res.data``."""
+    if res is None or not isinstance(res.data, Mapping):
+        return None
+    if "device_path" not in res.data:
+        return None
+    raw = res.data.get("device_path")
+    if raw is None:
+        return None
+    return validate_worker_device_path(raw, field_name="device_path")
+
+
+def _collect_boot_uuids_from_records(
+    *,
+    boot_res: DriverActionResult | None = None,
+    boot_exc: BaseException | None = None,
+    transition_rec: Mapping[str, Any] | None = None,
+) -> set[str]:
+    """Collect canonical lowercase UUIDs from ``boot_res``, ``boot_exc``, and ``transition_rec``."""
+    found: set[str] = set()
+    sources: list[Mapping[str, Any]] = []
+    if boot_res is not None and isinstance(boot_res.data, Mapping):
+        sources.append(boot_res.data)
+        embedded_res = boot_res.data.get("boot_transition")
+        if isinstance(embedded_res, Mapping):
+            sources.append(embedded_res)
+    if boot_exc is not None:
+        embedded_exc = getattr(boot_exc, "boot_transition", None)
+        if isinstance(embedded_exc, Mapping):
+            sources.append(embedded_exc)
+    if isinstance(transition_rec, Mapping):
+        sources.append(transition_rec)
+    for src in sources:
+        for key in ("udid", "device_uuid", "device_id"):
+            raw = src.get(key)
+            if isinstance(raw, str):
+                cleaned = raw.strip()
+                if cleaned and is_uuid_identifier(cleaned):
+                    found.add(cleaned.lower())
+    return found
+
+
+_TRANSITION_UNSET: Any = object()
+
+
+@dataclass(frozen=True, slots=True)
+class BootEvidence:
+    """Ownership and selector from a single operation-scoped transition snapshot."""
+
+    ownership: tuple[bool, bool, bool, bool]
+    verified_uuid: str | None
+    conflicting_identity: bool = False
+    unready: bool = False
+
+
+def resolve_boot_evidence(
+    driver: SimboxDriver,
+    *,
+    boot_res: DriverActionResult | None = None,
+    boot_exc: BaseException | None = None,
+    created_by_ensure: bool = False,
+    ensure_res: DriverActionResult | None = None,
+    expected_uuid: str | None = None,
+    transition_rec: Any = _TRANSITION_UNSET,
+) -> BootEvidence:
+    """Compare all operation claims before granting cleanup authority."""
+    resolved = (
+        resolve_boot_transition_record(driver, boot_res=boot_res, boot_exc=boot_exc)
+        if transition_rec is _TRANSITION_UNSET
+        else transition_rec
+    )
+    record = dict(resolved) if isinstance(resolved, Mapping) else None
+    conflict = BootEvidence((False, False, True, False), None, conflicting_identity=True)
+    if record is not None and record.get("_op_id_conflict") is True:
+        return conflict
+    identities = _collect_boot_uuids_from_records(
+        boot_res=boot_res, boot_exc=boot_exc, transition_rec=record
+    )
+    unready = False
+    if boot_res is not None and boot_res.backend is BackendKind.LINUX_X86SIM:
+        report = inspect_x86sim_boot(boot_res.data)
+        if report.conflict:
+            return conflict
+        if report.uuid is not None:
+            identities.add(report.uuid)
+        unready = boot_res.ok and report.unready
+    selected = extract_verified_result_uuid(ensure_res)
+    if expected_uuid is not None:
+        if not is_uuid_identifier(expected_uuid.strip()):
+            return conflict
+        pinned = expected_uuid.strip().lower()
+        if selected is not None and pinned != selected:
+            return conflict
+        selected = pinned
+    if len(identities) > 1 or (selected and identities and selected not in identities):
+        return conflict
+    # Ensure can veto a stop but never supplies a missing selector.
+    uid = next(iter(identities), None)
+    ownership = _boot_cleanup_from_record(
+        record,
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        created_by_ensure=created_by_ensure,
+    )
+    return BootEvidence(ownership, uid, unready=unready)
+
+
+def extract_verified_boot_uuid(
+    driver: SimboxDriver,
+    *,
+    boot_res: DriverActionResult | None = None,
+    boot_exc: BaseException | None = None,
+    expected_uuid: str | None = None,
+    transition_rec: Any = _TRANSITION_UNSET,
+) -> str | None:
+    """Return only a selector confirmed by this operation."""
+    return resolve_boot_evidence(
+        driver,
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        expected_uuid=expected_uuid,
+        transition_rec=transition_rec,
+    ).verified_uuid
+
+
+def reconcile_boot_cleanup(
     driver: SimboxDriver,
     *,
     boot_res: DriverActionResult | None,
     boot_exc: BaseException | None,
     created_by_ensure: bool,
-) -> tuple[bool, bool, bool, bool]:
-    """Reconcile boot ownership via one authoritative ledger for normal returns and exceptions.
+    ensure_res: DriverActionResult | None = None,
+    expected_uuid: str | None = None,
+    transition_rec: Any = _TRANSITION_UNSET,
+) -> tuple[bool, bool, bool, bool, str | None]:
+    """Return ownership and the stop target from the same operation snapshot."""
+    evidence = resolve_boot_evidence(
+        driver,
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        created_by_ensure=created_by_ensure,
+        ensure_res=ensure_res,
+        expected_uuid=expected_uuid,
+        transition_rec=transition_rec,
+    )
+    return (*evidence.ownership, evidence.verified_uuid if evidence.ownership[0] else None)
 
-    Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
-    """
-    transition_rec = getattr(driver, "last_boot_transition", None)
+
+def _boot_cleanup_from_record(
+    transition_rec: Mapping[str, Any] | None,
+    *,
+    boot_res: DriverActionResult | None,
+    boot_exc: BaseException | None,
+    created_by_ensure: bool,
+) -> tuple[bool, bool, bool, bool]:
+    """Classify the captured transition without another mutable driver read."""
+    is_failed_or_exc = boot_exc is not None or (boot_res is not None and not boot_res.ok)
+    if boot_exc is not None:
+        exc_rec = getattr(boot_exc, "boot_transition", None)
+        if isinstance(exc_rec, Mapping):
+            if is_rollback_unauthorized(exc_rec):
+                return (False, False, False, False)
+            if _forbids_stop_rollback(exc_rec):
+                return (False, False, False, False)
+            if exc_rec != transition_rec and exc_rec.get("cleanup_succeeded") is True:
+                return (False, False, False, False)
+
+    if boot_res is not None and isinstance(boot_res.data, Mapping):
+        if is_rollback_unauthorized(boot_res.data):
+            return (False, False, False, False)
+        if not boot_res.ok and _forbids_stop_rollback(boot_res.data):
+            return (False, False, False, False)
+        res_nested = boot_res.data.get("boot_transition")
+        if boot_res.data.get("cleanup_succeeded") is True or (
+            isinstance(res_nested, Mapping)
+            and res_nested != transition_rec
+            and res_nested.get("cleanup_succeeded") is True
+        ):
+            return (False, False, False, False)
+        if boot_res.data.get("did_transition") is False:
+            res_prior = boot_res.data.get("prior_state")
+            if res_prior == "running":
+                return (False, True, False, False)
+            if not (
+                (created_by_ensure or res_prior == "absent")
+                and boot_res.data.get("attempted") is True
+            ):
+                return (False, False, False, False)
+
     if isinstance(transition_rec, Mapping):
+        if is_rollback_unauthorized(transition_rec):
+            return (False, False, False, False)
+        if is_failed_or_exc and _forbids_stop_rollback(transition_rec):
+            return (False, False, False, False)
         if "did_transition" in transition_rec:
             did_trans = transition_rec.get("did_transition")
             attempted = transition_rec.get("attempted") is True
@@ -1472,6 +1923,9 @@ def reconcile_boot_ownership(
     if boot_res is None:
         return (False, False, True, False)
 
+    if not boot_res.ok and _forbids_stop_rollback(boot_res.data):
+        return (False, False, False, False)
+
     if boot_res.data.get("outcome") == "uncertain":
         return (False, False, True, False)
 
@@ -1485,7 +1939,11 @@ def reconcile_boot_ownership(
         or (has_already_flag and boot_res.data.get("already_booted") is False)
     )
     if partial_boot:
-        return (True, False, False, False)
+        bt = boot_res.data.get("boot_transition")
+        cleaned_up = boot_res.data.get("cleanup_succeeded") is True or (
+            isinstance(bt, Mapping) and bt.get("cleanup_succeeded") is True
+        )
+        return (not cleaned_up, False, False, False)
     if already_booted:
         return (False, True, False, False)
     if boot_res.ok:
@@ -1493,6 +1951,26 @@ def reconcile_boot_ownership(
             return (True, False, False, False)
         return (False, False, False, True)
     return (False, False, False, False)
+
+
+def reconcile_boot_ownership(
+    driver: SimboxDriver,
+    *,
+    boot_res: DriverActionResult | None,
+    boot_exc: BaseException | None,
+    created_by_ensure: bool,
+) -> tuple[bool, bool, bool, bool]:
+    """Reconcile boot ownership via one authoritative ledger for normal returns and exceptions.
+
+    Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
+    """
+    started, already, uncertain, unknown, _verified_uuid = reconcile_boot_cleanup(
+        driver,
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        created_by_ensure=created_by_ensure,
+    )
+    return (started, already, uncertain, unknown)
 
 
 _JSON_CYCLE_PLACEHOLDER = "[cycle]"
@@ -1692,11 +2170,154 @@ class StateCapableDriver(Protocol):
     ) -> DriverActionResult: ...
 
 
+DEFAULT_PROBE_MAX_WORKERS = 6
+
+
+def _probe_supports_deadline(driver: SimboxDriver) -> bool:
+    try:
+        sig = inspect.signature(driver.probe_capabilities)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "deadline" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+_CONSERVATIVE_BACKEND_PROVENANCE: dict[BackendKind, HardwareProvenance] = {
+    BackendKind.LINUX_X86SIM: HardwareProvenance.LINUX_EMULATED,
+    BackendKind.LINUX_KVM_VM: HardwareProvenance.LINUX_KVM,
+    BackendKind.ANDROID: HardwareProvenance.ANDROID_HOST,
+    BackendKind.PHYSICAL_IOS: HardwareProvenance.PHYSICAL_DEVICE,
+    BackendKind.MAC_NATIVE: HardwareProvenance.EXTERNAL_PROVIDER,
+    BackendKind.MAC_TART_VM: HardwareProvenance.EXTERNAL_PROVIDER,
+    BackendKind.EXTERNAL_INTEROP: HardwareProvenance.EXTERNAL_PROVIDER,
+}
+_EVENT_WAIT_CHUNK_SECONDS = 60.0
+
+
+def _capture_driver_fallback_provenance(
+    driver: SimboxDriver,
+    backend: BackendKind,
+) -> HardwareProvenance:
+    """Return conservative provenance without invoking live hardware-probing properties."""
+    driver_dict = getattr(driver, "__dict__", None)
+    if isinstance(driver_dict, Mapping):
+        cached = driver_dict.get("_probed_provenance")
+        if isinstance(cached, HardwareProvenance):
+            return cached
+        direct = driver_dict.get("_provenance")
+        if isinstance(direct, HardwareProvenance):
+            return direct
+    if backend in (BackendKind.MAC_NATIVE, BackendKind.MAC_TART_VM):
+        return HardwareProvenance.EXTERNAL_PROVIDER
+    return _CONSERVATIVE_BACKEND_PROVENANCE.get(backend, HardwareProvenance.EXTERNAL_PROVIDER)
+
+
+def _wait_event_until(event: threading.Event, deadline: float | None) -> bool:
+    """Wait on ``event`` until ``deadline`` in bounded chunks to avoid ``TIMEOUT_MAX`` overflow."""
+    if deadline is None:
+        event.wait()
+        return True
+    while True:
+        if event.is_set():
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return event.is_set()
+        chunk = min(rem, _EVENT_WAIT_CHUNK_SECONDS)
+        if event.wait(timeout=chunk):
+            return True
+
+
+def _offline_probe_manifest(
+    driver: SimboxDriver,
+    backend: BackendKind,
+    labels: tuple[str, ...],
+    warning: str,
+    *,
+    status: NodeStatus = NodeStatus.OFFLINE,
+    fallback_node_id: str | None = None,
+    fallback_provenance: HardwareProvenance | None = None,
+    allow_driver_property_reads: bool = True,
+) -> NodeCapabilityManifest:
+    if fallback_node_id is not None:
+        node_id = fallback_node_id
+    elif allow_driver_property_reads:
+        node_id = DriverRegistry._fallback_node_id(driver, backend)
+    else:
+        node_id = f"local-{backend.value}"
+    if fallback_provenance is not None:
+        provenance = fallback_provenance
+    elif allow_driver_property_reads:
+        provenance = _capture_driver_fallback_provenance(driver, backend)
+    else:
+        provenance = _CONSERVATIVE_BACKEND_PROVENANCE.get(
+            backend, HardwareProvenance.EXTERNAL_PROVIDER
+        )
+    return NodeCapabilityManifest(
+        node_id=node_id,
+        backend=backend,
+        provenance=provenance,
+        status=status,
+        host_os=normalize_host_os(),
+        host_arch=normalize_host_arch(),
+        cpu_cores=host_cpu_cores(),
+        memory_gb=host_memory_gb(),
+        labels=merge_labels(("local",), labels),
+        warnings=(sanitize_warning(warning),),
+        probed_at=utc_now_iso(),
+    )
+
+
+_INFLIGHT_PROBE_LOCK = threading.Lock()
+_INFLIGHT_PROBE_OWNERS: dict[int, int] = {}
+
+
+def _claim_driver_probe(driver_key: int) -> tuple[bool, bool]:
+    """Claim exclusive probe ownership for ``driver_key`` on the current thread.
+
+    Returns ``(allowed, owns_claim)``. If the current thread already holds the claim
+    (e.g. ``probe_all`` delegating into ``probe_driver_defensively``), returns
+    ``(True, False)`` so the outer owner releases it. If another thread holds the claim,
+    returns ``(False, False)``.
+    """
+    tid = threading.get_ident()
+    with _INFLIGHT_PROBE_LOCK:
+        owner = _INFLIGHT_PROBE_OWNERS.get(driver_key)
+        if owner is None:
+            _INFLIGHT_PROBE_OWNERS[driver_key] = tid
+            return True, True
+        if owner == tid:
+            return True, False
+        return False, False
+
+
+def _release_driver_probe(driver_key: int) -> None:
+    """Release exclusive probe ownership held by the current thread for ``driver_key``."""
+    tid = threading.get_ident()
+    with _INFLIGHT_PROBE_LOCK:
+        if _INFLIGHT_PROBE_OWNERS.get(driver_key) == tid:
+            _INFLIGHT_PROBE_OWNERS.pop(driver_key, None)
+
+
+def _is_driver_probe_busy(driver_key: int) -> bool:
+    """Return True if any active probe claim is currently held for ``driver_key``."""
+    with _INFLIGHT_PROBE_LOCK:
+        return driver_key in _INFLIGHT_PROBE_OWNERS
+
+
 class DriverRegistry:
     """In-memory registry of pluggable :class:`SimboxDriver` instances keyed by BackendKind."""
 
     def __init__(self) -> None:
         self._drivers: dict[BackendKind, SimboxDriver] = {}
+        self._fallback_meta: dict[BackendKind, tuple[str, HardwareProvenance]] = {}
 
     def register(self, driver: SimboxDriver, *, replace: bool = False) -> None:
         """Register a driver implementing :class:`SimboxDriver`.
@@ -1724,7 +2345,9 @@ class DriverRegistry:
                 f"Driver already registered for backend {backend.value!r}",
                 hint="Pass replace=True to explicitly override an existing driver registration.",
             )
+        fallback_node_id = self._fallback_node_id(driver, backend)
         self._drivers[backend] = driver
+        self._fallback_meta[backend] = (fallback_node_id, provenance)
 
     def get(self, backend: BackendKind) -> SimboxDriver:
         """Return the driver registered for ``backend`` or raise :class:`FabricError`."""
@@ -1782,20 +2405,347 @@ class DriverRegistry:
         *,
         labels: tuple[str, ...] = (),
         backend: BackendKind | None = None,
+        deadline: float | None = None,
+        fallback_node_id: str | None = None,
+        fallback_provenance: HardwareProvenance | None = None,
     ) -> NodeCapabilityManifest:
-        """Probe a single driver defensively with the same error isolation as :meth:`probe_all`."""
-        return probe_driver_defensively(driver, labels=labels, backend=backend)
+        """Probe a single driver defensively with the same error isolation as :meth:`probe_all`.
 
-    def probe_all(self, *, labels: tuple[str, ...] = ()) -> list[NodeCapabilityManifest]:
-        """Probe every registered driver defensively, isolating per-driver probe failures."""
+        For drivers registered in this registry, fills omitted ``backend`` / fallback metadata
+        from registration-time snapshots so busy/timeout returns never read live driver
+        properties. Unregistered drivers preserve :func:`probe_driver_defensively` semantics.
+        """
+        resolved_backend = backend
+        if resolved_backend is None:
+            for reg_backend, reg_driver in self._drivers.items():
+                if reg_driver is driver:
+                    resolved_backend = reg_backend
+                    break
+        if resolved_backend is not None and self._drivers.get(resolved_backend) is driver:
+            reg_node_id, reg_prov = self._registered_fallback_meta(resolved_backend)
+            if fallback_node_id is None:
+                fallback_node_id = reg_node_id
+            if fallback_provenance is None:
+                fallback_provenance = reg_prov
+        return probe_driver_defensively(
+            driver,
+            labels=labels,
+            backend=resolved_backend,
+            deadline=deadline,
+            fallback_node_id=fallback_node_id,
+            fallback_provenance=fallback_provenance,
+        )
+
+    def _invoke_probe_driver(
+        self,
+        driver: SimboxDriver,
+        *,
+        labels: tuple[str, ...],
+        backend: BackendKind,
+        deadline: float | None,
+        fallback_node_id: str | None = None,
+        fallback_provenance: HardwareProvenance | None = None,
+    ) -> NodeCapabilityManifest:
+        if type(self).probe_driver is DriverRegistry.probe_driver:
+            return self.probe_driver(
+                driver,
+                labels=labels,
+                backend=backend,
+                deadline=deadline,
+                fallback_node_id=fallback_node_id,
+                fallback_provenance=fallback_provenance,
+            )
+        if deadline is None:
+            return self.probe_driver(driver, labels=labels, backend=backend)
+        try:
+            sig = inspect.signature(self.probe_driver)
+            accepts_deadline = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                or (
+                    p.name == "deadline"
+                    and p.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                )
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_deadline = False
+        if accepts_deadline:
+            return self.probe_driver(driver, labels=labels, backend=backend, deadline=deadline)
+        return self.probe_driver(driver, labels=labels, backend=backend)
+
+    def _registered_fallback_meta(self, backend: BackendKind) -> tuple[str, HardwareProvenance]:
+        """Return registration-time fallback metadata without touching driver properties."""
+        cached = self._fallback_meta.get(backend)
+        if cached is not None:
+            return cached
+        return (
+            f"local-{backend.value}",
+            _CONSERVATIVE_BACKEND_PROVENANCE.get(backend, HardwareProvenance.EXTERNAL_PROVIDER),
+        )
+
+    def probe_all(
+        self,
+        *,
+        labels: tuple[str, ...] = (),
+        max_workers: int | None = None,
+        timeout: float | None = None,
+    ) -> list[NodeCapabilityManifest]:
+        """Probe every registered driver concurrently while preserving registration order.
+
+        Isolates per-driver probe failures and enforces optional monotonic ``timeout`` budgets
+        without blocking indefinitely on hung drivers.
+        """
         if not isinstance(labels, tuple):
             raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
-        clean_labels = merge_labels(labels)
+        if max_workers is not None and (
+            isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1
+        ):
+            raise FabricError(
+                f"max_workers must be a positive integer or None, got {max_workers!r}"
+            )
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                raise FabricError(f"timeout must be a positive number or None, got {timeout!r}")
+            try:
+                timeout_f = float(timeout)
+            except OverflowError as exc:
+                raise FabricError("timeout must be a finite positive number") from exc
+            if not math.isfinite(timeout_f) or timeout_f <= 0.0:
+                raise FabricError("timeout must be a finite positive number")
+            deadline: float | None = time.monotonic() + timeout_f
+        else:
+            deadline = None
 
-        return [
-            self.probe_driver(driver, labels=clean_labels, backend=backend)
-            for backend, driver in self._drivers.items()
-        ]
+        clean_labels = merge_labels(labels)
+        pairs = list(self._drivers.items())
+        if not pairs:
+            return []
+
+        worker_cap = max_workers if max_workers is not None else DEFAULT_PROBE_MAX_WORKERS
+        if (len(pairs) == 1 or worker_cap == 1) and deadline is None:
+            sync_results: list[NodeCapabilityManifest] = []
+            for backend, driver in pairs:
+                fb_node_id, fb_prov = self._registered_fallback_meta(backend)
+                driver_key = id(driver)
+                allowed, owns_claim = _claim_driver_probe(driver_key)
+                if not allowed:
+                    sync_results.append(
+                        _offline_probe_manifest(
+                            driver,
+                            backend,
+                            clean_labels,
+                            (
+                                f"Capability probe skipped: previous probe for "
+                                f"{backend.value} is still running"
+                            ),
+                            fallback_node_id=fb_node_id,
+                            fallback_provenance=fb_prov,
+                        )
+                    )
+                    continue
+                try:
+                    sync_results.append(
+                        self._invoke_probe_driver(
+                            driver,
+                            labels=clean_labels,
+                            backend=backend,
+                            deadline=None,
+                            fallback_node_id=fb_node_id,
+                            fallback_provenance=fb_prov,
+                        )
+                    )
+                finally:
+                    if owns_claim:
+                        _release_driver_probe(driver_key)
+            return sync_results
+
+        pool_size = min(len(pairs), worker_cap)
+        slots: list[dict[str, Any]] = []
+        for backend, driver in pairs:
+            fb_node_id, fb_prov = self._registered_fallback_meta(backend)
+            slots.append(
+                {
+                    "backend": backend,
+                    "driver": driver,
+                    "driver_key": id(driver),
+                    "fallback_node_id": fb_node_id,
+                    "fallback_provenance": fb_prov,
+                    "already_inflight": False,
+                    "done": threading.Event(),
+                    "completed_at": None,
+                    "manifest": None,
+                    "error": None,
+                }
+            )
+        stop_event = threading.Event()
+        gate = threading.Condition()
+        active_workers = 0
+
+        def _signal_stop() -> None:
+            stop_event.set()
+            with gate:
+                gate.notify_all()
+
+        def _worker(slot: dict[str, Any]) -> None:
+            nonlocal active_workers
+            acquired = False
+            owns_claim = False
+            driver_key: int = slot["driver_key"]
+            try:
+                with gate:
+                    while not stop_event.is_set() and active_workers >= pool_size:
+                        if deadline is not None:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0.0:
+                                return
+                            gate.wait(timeout=min(_EVENT_WAIT_CHUNK_SECONDS, rem))
+                        else:
+                            gate.wait()
+                    if stop_event.is_set():
+                        return
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return
+                    active_workers += 1
+                    acquired = True
+
+                allowed, owns_claim = _claim_driver_probe(driver_key)
+                if not allowed:
+                    slot["already_inflight"] = True
+                    return
+
+                slot["manifest"] = self._invoke_probe_driver(
+                    slot["driver"],
+                    labels=clean_labels,
+                    backend=slot["backend"],
+                    deadline=deadline,
+                    fallback_node_id=slot["fallback_node_id"],
+                    fallback_provenance=slot["fallback_provenance"],
+                )
+                slot["completed_at"] = time.monotonic()
+            except BaseException as exc:
+                slot["error"] = exc
+                slot["completed_at"] = time.monotonic()
+            finally:
+                if owns_claim:
+                    _release_driver_probe(driver_key)
+                if acquired:
+                    with gate:
+                        active_workers -= 1
+                        gate.notify_all()
+                slot["done"].set()
+
+        threads: list[threading.Thread] = []
+        timed_out_any = False
+        abnormal_exit = False
+        try:
+            for idx, slot in enumerate(slots):
+                driver_key = slot["driver_key"]
+                if _is_driver_probe_busy(driver_key):
+                    slot["already_inflight"] = True
+                    slot["done"].set()
+                    continue
+                thread = threading.Thread(
+                    target=_worker,
+                    args=(slot,),
+                    name=f"simbox-probe-{idx}",
+                    daemon=True,
+                )
+                thread.start()
+                threads.append(thread)
+
+            results: list[NodeCapabilityManifest] = []
+            for slot in slots:
+                done_event: threading.Event = slot["done"]
+                finished = _wait_event_until(done_event, deadline)
+                if slot["already_inflight"]:
+                    results.append(
+                        _offline_probe_manifest(
+                            slot["driver"],
+                            slot["backend"],
+                            clean_labels,
+                            (
+                                f"Capability probe skipped: previous probe for "
+                                f"{slot['backend'].value} is still running"
+                            ),
+                            fallback_node_id=slot["fallback_node_id"],
+                            fallback_provenance=slot["fallback_provenance"],
+                            allow_driver_property_reads=False,
+                        )
+                    )
+                    continue
+                if not finished:
+                    timed_out_any = True
+                    _signal_stop()
+                    results.append(
+                        _offline_probe_manifest(
+                            slot["driver"],
+                            slot["backend"],
+                            clean_labels,
+                            f"Capability probe timed out for {slot['backend'].value}",
+                            fallback_node_id=slot["fallback_node_id"],
+                            fallback_provenance=slot["fallback_provenance"],
+                            allow_driver_property_reads=False,
+                        )
+                    )
+                    continue
+                completed_at: float | None = slot["completed_at"]
+                if slot["error"] is not None:
+                    if (
+                        deadline is not None
+                        and completed_at is not None
+                        and completed_at > deadline
+                    ):
+                        timed_out_any = True
+                        _signal_stop()
+                        results.append(
+                            _offline_probe_manifest(
+                                slot["driver"],
+                                slot["backend"],
+                                clean_labels,
+                                f"Capability probe timed out for {slot['backend'].value}",
+                                fallback_node_id=slot["fallback_node_id"],
+                                fallback_provenance=slot["fallback_provenance"],
+                                allow_driver_property_reads=False,
+                            )
+                        )
+                        continue
+                    abnormal_exit = True
+                    _signal_stop()
+                    raise slot["error"]
+                manifest = slot["manifest"]
+                if manifest is None or (
+                    deadline is not None and (completed_at is None or completed_at > deadline)
+                ):
+                    timed_out_any = True
+                    _signal_stop()
+                    results.append(
+                        _offline_probe_manifest(
+                            slot["driver"],
+                            slot["backend"],
+                            clean_labels,
+                            f"Capability probe timed out for {slot['backend'].value}",
+                            fallback_node_id=slot["fallback_node_id"],
+                            fallback_provenance=slot["fallback_provenance"],
+                            allow_driver_property_reads=False,
+                        )
+                    )
+                else:
+                    results.append(manifest)
+            return results
+        except BaseException:
+            abnormal_exit = True
+            _signal_stop()
+            raise
+        finally:
+            if timed_out_any or abnormal_exit:
+                _signal_stop()
+            else:
+                for thread in threads:
+                    thread.join()
 
 
 def probe_driver_defensively(
@@ -1803,6 +2753,9 @@ def probe_driver_defensively(
     *,
     labels: tuple[str, ...] = (),
     backend: BackendKind | None = None,
+    deadline: float | None = None,
+    fallback_node_id: str | None = None,
+    fallback_provenance: HardwareProvenance | None = None,
 ) -> NodeCapabilityManifest:
     """Probe a single driver defensively, isolating expected probe failures into a manifest.
 
@@ -1815,7 +2768,38 @@ def probe_driver_defensively(
     clean_labels = merge_labels(labels)
     resolved_backend = backend if backend is not None else driver.backend
 
+    if deadline is not None and time.monotonic() >= deadline:
+        return _offline_probe_manifest(
+            driver,
+            resolved_backend,
+            clean_labels,
+            f"Capability probe timed out before starting for {resolved_backend.value}",
+            fallback_node_id=fallback_node_id,
+            fallback_provenance=fallback_provenance,
+            allow_driver_property_reads=False,
+        )
+
+    driver_key = id(driver)
+    allowed, owns_claim = _claim_driver_probe(driver_key)
+    if not allowed:
+        return _offline_probe_manifest(
+            driver,
+            resolved_backend,
+            clean_labels,
+            (
+                f"Capability probe skipped: previous probe for "
+                f"{resolved_backend.value} is still running"
+            ),
+            fallback_node_id=fallback_node_id,
+            fallback_provenance=fallback_provenance,
+            allow_driver_property_reads=False,
+        )
+
     try:
+        if deadline is not None and _probe_supports_deadline(driver):
+            probe_fn: Any = driver.probe_capabilities
+            manifest: NodeCapabilityManifest = probe_fn(labels=clean_labels, deadline=deadline)
+            return manifest
         return driver.probe_capabilities(labels=clean_labels)
     except (
         SimboxError,
@@ -1833,27 +2817,198 @@ def probe_driver_defensively(
             if isinstance(exc, OSError) and exc.errno in unsupported_errnos
             else NodeStatus.OFFLINE
         )
-        return NodeCapabilityManifest(
-            node_id=DriverRegistry._fallback_node_id(driver, resolved_backend),
-            backend=resolved_backend,
-            provenance={
-                BackendKind.LINUX_X86SIM: HardwareProvenance.LINUX_EMULATED,
-                BackendKind.LINUX_KVM_VM: HardwareProvenance.LINUX_KVM,
-            }.get(resolved_backend, HardwareProvenance.EXTERNAL_PROVIDER),
+        return _offline_probe_manifest(
+            driver,
+            resolved_backend,
+            clean_labels,
+            f"Capability probe failed for {resolved_backend.value}: {exc}",
             status=status,
-            host_os=normalize_host_os(),
-            host_arch=normalize_host_arch(),
-            cpu_cores=host_cpu_cores(),
-            memory_gb=host_memory_gb(),
-            labels=merge_labels(("local",), clean_labels),
-            warnings=(
-                sanitize_warning(f"Capability probe failed for {resolved_backend.value}: {exc}"),
-            ),
-            probed_at=utc_now_iso(),
+            fallback_node_id=fallback_node_id,
+            fallback_provenance=fallback_provenance,
         )
+    finally:
+        if owns_claim:
+            _release_driver_probe(driver_key)
+
+
+def _boot_callable_accepts_kwarg(
+    boot_fn: Any, kwarg: str, *, allow_var_keyword: bool = False
+) -> bool:
+    """Return True iff ``boot_fn`` accepts ``kwarg`` (or ``**kwargs`` when allowed)."""
+    if not callable(boot_fn):
+        return False
+    try:
+        sig = inspect.signature(boot_fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    param = params.get(kwarg)
+    if param is not None and param.kind in (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        return True
+    return allow_var_keyword and any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+
+
+def _driver_boot_declares_kwarg(driver: Any, kwarg: str) -> bool:
+    """Return True iff ``driver.boot_device`` accepts ``kwarg`` (including x86sim forwarders)."""
+    boot_fn = getattr(driver, "boot_device", None)
+    x86sim = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM
+    return _boot_callable_accepts_kwarg(boot_fn, kwarg, allow_var_keyword=x86sim)
+
+
+def driver_boot_declares_expected_uuid(driver: Any) -> bool:
+    """Return True iff ``driver.boot_device`` accepts ``expected_uuid``."""
+    return _driver_boot_declares_kwarg(driver, "expected_uuid")
+
+
+def driver_boot_declares_expected_device_path(driver: Any) -> bool:
+    """Return True iff ``driver.boot_device`` accepts ``expected_device_path``."""
+    return _driver_boot_declares_kwarg(driver, "expected_device_path")
+
+
+class BootPinUnsupported(FabricError):
+    """The boot method cannot represent a required selector. No call has been made."""
+
+
+def call_driver_boot_device(
+    driver: Any,
+    target_id: str,
+    *,
+    preset: str | None = None,
+    dry_run: bool | None = None,
+    timeout: float | None = None,
+    expected_uuid: str | None = None,
+    expected_device_path: Path | str | None = None,
+    boot_fn: Any = None,
+) -> DriverActionResult:
+    """Invoke ``driver.boot_device`` enforcing every supplied identity pin (fail-closed)."""
+    captured_boot_fn = driver.boot_device if boot_fn is None else boot_fn
+    kwargs: dict[str, Any] = {"preset": preset}
+    if dry_run is not None:
+        kwargs["dry_run"] = dry_run
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    try:
+        sig = inspect.signature(captured_boot_fn)
+    except (TypeError, ValueError):
+        sig = None
+    params = sig.parameters if sig is not None else {}
+    forwarding = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM and any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    for key, value in (
+        ("expected_uuid", expected_uuid),
+        ("expected_device_path", expected_device_path),
+    ):
+        if value is None:
+            continue
+        param = params.get(key)
+        named = param is not None and param.kind in (
+            inspect.Parameter.KEYWORD_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        if named or forwarding:
+            kwargs[key] = value
+        else:
+            raise BootPinUnsupported(
+                f"Refusing unbound boot for {target_id!r}: driver {type(driver).__name__} "
+                f"cannot enforce {key!r} target identity pinning."
+            )
+    res: DriverActionResult = captured_boot_fn(target_id, **kwargs)
+    return res
+
+
+def stop_selector_keywords(stop_fn: Any, *, x86sim: bool) -> frozenset[str]:
+    """Return enforceable stop options, including x86sim forwarding adapters."""
+    try:
+        params = inspect.signature(stop_fn).parameters
+    except (TypeError, ValueError):
+        return frozenset()
+    keys = frozenset({"by_uuid", "allow_ambiguous_cli"})
+    if x86sim and any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return keys
+    return frozenset(
+        name
+        for name in keys
+        if name in params
+        and params[name].kind
+        in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    )
+
+
+def call_driver_stop_device(
+    driver: Any,
+    target_id: str,
+    *,
+    dry_run: bool | None = None,
+    by_uuid: bool | None = None,
+    allow_ambiguous_cli: bool | None = None,
+) -> DriverActionResult:
+    """Preserve x86sim selector and cleanup restrictions through forwarding drivers."""
+    stop_fn = driver.stop_device
+    kwargs: dict[str, Any] = {}
+    if dry_run is not None:
+        kwargs["dry_run"] = dry_run
+    backend = getattr(driver, "backend", None)
+    x86sim = backend is BackendKind.LINUX_X86SIM
+    supported = stop_selector_keywords(stop_fn, x86sim=x86sim)
+    for key, value in (("by_uuid", by_uuid), ("allow_ambiguous_cli", allow_ambiguous_cli)):
+        if value is not None and key in supported:
+            kwargs[key] = value
+    # Older mesh workers only accept a plain string. Dropping the restriction
+    # would turn unattended cleanup into an explicit name-first CLI stop.
+    if allow_ambiguous_cli is False and x86sim and "allow_ambiguous_cli" not in kwargs:
+        raise FabricError(
+            f"Refusing unattended x86sim stop for {target_id!r}: the driver cannot "
+            "enforce an identity-exclusive stop. Inspect the device and stop it explicitly."
+        )
+    if by_uuid is True and x86sim and "by_uuid" not in kwargs:
+        raise FabricError(
+            f"Refusing UUID-pinned x86sim stop for {target_id!r}: the driver cannot "
+            "enforce by_uuid=True. Inspect the device and stop it explicitly."
+        )
+    if (
+        by_uuid is False
+        and x86sim
+        and "by_uuid" not in kwargs
+        and isinstance(target_id, str)
+        and is_uuid_identifier(target_id.strip())
+    ):
+        raise FabricError(
+            f"Refusing display-name x86sim stop for UUID-shaped target {target_id!r}: "
+            "the driver cannot enforce by_uuid=False."
+        )
+    if (
+        x86sim
+        and by_uuid is not None
+        and "by_uuid" not in kwargs
+        and (by_uuid or is_uuid_identifier(target_id.strip()))
+    ):
+        raise FabricError(
+            f"Refusing x86sim stop for {target_id!r}: driver cannot enforce by_uuid={by_uuid}."
+        )
+    if backend is BackendKind.MAC_NATIVE and by_uuid is not None and "by_uuid" not in kwargs:
+        target_is_uuid = isinstance(target_id, str) and is_uuid_identifier(target_id.strip())
+        if by_uuid is True and not target_is_uuid:
+            raise FabricError(
+                f"Refusing UUID-only macOS stop for non-UUID target {target_id!r}: "
+                "MacNativeDriver cannot enforce by_uuid=True on a display name."
+            )
+        if by_uuid is False and target_is_uuid:
+            raise FabricError(
+                f"Refusing display-name macOS stop for UUID-shaped target {target_id!r}: "
+                "MacNativeDriver resolves UUID-shaped identifiers by UDID rather than display name."
+            )
+    res: DriverActionResult = stop_fn(target_id, **kwargs)
+    return res
 
 
 __all__ = [
+    "DEFAULT_PROBE_MAX_WORKERS",
     "DYNAMIC_TYPE_TO_SIMCTL",
     "MAX_SIMSTATE_DATA_BYTES",
     "MAX_SIMSTATE_FILES",
@@ -1865,22 +3020,36 @@ __all__ = [
     "VALID_UI_APPEARANCES",
     "VALID_UI_POSTURES",
     "AppTerminateCapableDriver",
+    "BootEvidence",
+    "BootPinUnsupported",
     "DriverRegistry",
     "PairingCapableDriver",
     "SimboxDriver",
     "StateCapableDriver",
     "SweepCapableDriver",
+    "call_driver_boot_device",
+    "call_driver_stop_device",
     "capture_app_preferences_defaults",
     "copy_contained_regular_files",
     "decode_plist_defaults",
+    "driver_boot_declares_expected_device_path",
+    "driver_boot_declares_expected_uuid",
     "encode_plist_defaults",
+    "extract_verified_boot_uuid",
+    "extract_verified_result_device_path",
+    "extract_verified_result_uuid",
     "host_cpu_cores",
     "host_memory_gb",
+    "inspect_x86sim_boot",
+    "is_rollback_unauthorized",
     "merge_labels",
     "normalize_host_arch",
     "normalize_host_os",
     "probe_driver_defensively",
+    "reconcile_boot_cleanup",
     "reconcile_boot_ownership",
+    "resolve_boot_evidence",
+    "resolve_boot_transition_record",
     "restore_contained_regular_files",
     "sanitize_action_field",
     "sanitize_detail",
@@ -1888,6 +3057,7 @@ __all__ = [
     "sanitize_single_line",
     "sanitize_warning",
     "serialize_plist_defaults",
+    "stop_selector_keywords",
     "utc_now_iso",
     "validate_driver_bundle_id",
     "validate_driver_device_name",
@@ -1901,4 +3071,5 @@ __all__ = [
     "validate_ui_appearance",
     "validate_ui_locale",
     "validate_ui_posture",
+    "validate_worker_device_path",
 ]

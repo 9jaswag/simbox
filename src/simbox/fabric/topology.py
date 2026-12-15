@@ -5,13 +5,13 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import inspect
 import json
 import math
 import os
 import re
 import stat
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -38,18 +38,31 @@ from simbox.fabric.models import (
     TopologyAction,
     TopologyApplyResult,
     TopologyPlan,
+    is_uuid_identifier,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
+    call_driver_boot_device,
+    call_driver_stop_device,
+    extract_verified_result_device_path,
+    inspect_x86sim_boot,
+    is_rollback_unauthorized,
     merge_labels,
+    resolve_boot_transition_record,
     sanitize_detail,
     sanitize_single_line,
     sanitize_warning,
     utc_now_iso,
 )
-from simbox.fabric.router import PolicyRouter, append_provenance_audit, runtime_matches
+from simbox.fabric.router import (
+    PolicyRouter,
+    append_provenance_audit,
+    parse_runtime_token,
+    runtime_matches,
+    tart_source_satisfies_runtime,
+)
 from simbox.fabric.spec import validate_project_spec
 from simbox.paths import SimboxPaths
 from simbox.profiles import VmProfile, get_profile
@@ -60,7 +73,6 @@ PROVENANCE_LOG_FILENAME = "provenance.jsonl"
 TOPOLOGY_LOCK_FILENAME = ".topology.lock"
 MAX_TOPOLOGY_STATE_BYTES = 2 * 1024 * 1024
 
-_MAX_PROBE_WORKERS = 8
 _VALID_PLAN_ACTIONS: frozenset[str] = frozenset({"up", "down"})
 _OPERATIONAL_NODE_STATUSES: frozenset[NodeStatus] = frozenset(
     {NodeStatus.READY, NodeStatus.DEGRADED}
@@ -247,24 +259,8 @@ def _topology_state_lock(fabric_dir: Path) -> Iterator[None]:
 
 
 def _probe_registry_parallel(registry: DriverRegistry) -> list[NodeCapabilityManifest]:
-    """Probe registered drivers concurrently while preserving deterministic registration order."""
-    if type(registry).probe_all is not DriverRegistry.probe_all or "probe_all" in registry.__dict__:
-        return list(registry.probe_all())
-
-    backends = registry.backends()
-    if not backends:
-        return []
-    if len(backends) == 1:
-        return list(registry.probe_all())
-
-    pairs = [(backend, registry.get(backend)) for backend in backends]
-    max_workers = min(len(pairs), _MAX_PROBE_WORKERS)
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(registry.probe_driver, driver, backend=backend)
-            for backend, driver in pairs
-        ]
-        return [future.result() for future in futures]
+    """Probe registered drivers concurrently via :meth:`DriverRegistry.probe_all`."""
+    return list(registry.probe_all())
 
 
 def _build_bound_local_drivers(
@@ -390,23 +386,37 @@ def _validate_local_driver_binding(
                         "inspect local driver capabilities with 'simbox doctor'."
                     ),
                 )
-            if device.runtime is not None and (
-                not local_manifest.supported_runtimes
-                or not runtime_matches(
-                    device.runtime,
-                    local_manifest.supported_runtimes,
-                    platform=device.platform,
-                )
-            ):
-                raise FabricError(
-                    f"Cannot execute {action!r} for device {device_name!r} on node "
-                    f"{node_id!r} ({backend.value}): local driver does not support runtime "
-                    f"{device.runtime!r}",
-                    hint=(
-                        "Install the requested runtime on the local host or inspect "
-                        "available runtimes with 'simbox doctor'."
-                    ),
-                )
+            if device.runtime is not None:
+                req_rt_parsed = parse_runtime_token(device.runtime)
+                if (
+                    backend is BackendKind.MAC_TART_VM
+                    and isinstance(device.preset, str)
+                    and "/" in device.preset
+                    and (req_rt_parsed is None or req_rt_parsed.normalized != "macos")
+                ):
+                    local_rt_ok = bool(local_manifest.supported_runtimes) and (
+                        tart_source_satisfies_runtime(
+                            device.preset,
+                            device.runtime,
+                            local_manifest.supported_runtimes,
+                        )
+                    )
+                else:
+                    local_rt_ok = bool(local_manifest.supported_runtimes) and runtime_matches(
+                        device.runtime,
+                        local_manifest.supported_runtimes,
+                        platform=device.platform,
+                    )
+                if not local_rt_ok:
+                    raise FabricError(
+                        f"Cannot execute {action!r} for device {device_name!r} on node "
+                        f"{node_id!r} ({backend.value}): local driver does not support runtime "
+                        f"{device.runtime!r}",
+                        hint=(
+                            "Install the requested runtime on the local host or inspect "
+                            "available runtimes with 'simbox doctor'."
+                        ),
+                    )
             kvm_profile_err = _kvm_profile_rejection_reason(device, local_manifest)
             if kvm_profile_err is not None:
                 raise FabricError(
@@ -647,12 +657,34 @@ def collect_node_manifests(
     return _merge_node_manifests(clean_spec, local_manifests, extra_nodes=clean_extras)
 
 
+_STRICT_DEVICE_BACKENDS: frozenset[BackendKind] = frozenset(
+    {
+        BackendKind.PHYSICAL_IOS,
+        BackendKind.MAC_TART_VM,
+        BackendKind.ANDROID,
+    }
+)
+
+
 def _route_requirements_for_device(dev: DeviceSpec) -> RouteRequirements:
+    required_backends = (
+        (dev.backend,) if dev.backend is not None and dev.backend in _STRICT_DEVICE_BACKENDS else ()
+    )
+    req_rt_parsed = parse_runtime_token(dev.runtime) if dev.runtime is not None else None
     return RouteRequirements(
         step=StepKind.BOOT,
         platform=dev.platform,
         runtime=dev.runtime,
         preferred_backends=(dev.backend,) if dev.backend is not None else (),
+        required_backends=required_backends,
+        source_preset=(
+            dev.preset
+            if (
+                dev.backend is BackendKind.MAC_TART_VM
+                and (req_rt_parsed is None or req_rt_parsed.normalized != "macos")
+            )
+            else None
+        ),
     )
 
 
@@ -1121,27 +1153,58 @@ def _plan_topology(
                         f"falling back to {node_id} ({backend.value})."
                     )
                 )
+                if backend is BackendKind.PHYSICAL_IOS:
+                    actions.append(
+                        TopologyAction(
+                            device_name=dev.name,
+                            action="noop",
+                            node_id=node_id,
+                            backend=backend,
+                            reason=_sanitize_reason(
+                                f"Release topology ownership of externally managed physical iOS "
+                                f"device {dev.name} on {node_id} without powering it off (fallback)"
+                            ),
+                        )
+                    )
+                else:
+                    actions.append(
+                        TopologyAction(
+                            device_name=dev.name,
+                            action="stop",
+                            node_id=node_id,
+                            backend=backend,
+                            reason=_sanitize_reason(f"Stop {dev.name} on {node_id} (fallback)"),
+                        )
+                    )
+                continue
+
+            routes.append(decision)
+            if decision.selected_node.backend is BackendKind.PHYSICAL_IOS:
+                actions.append(
+                    TopologyAction(
+                        device_name=dev.name,
+                        action="noop",
+                        node_id=decision.selected_node.node_id,
+                        backend=decision.selected_node.backend,
+                        reason=_sanitize_reason(
+                            f"Release topology ownership of externally managed physical iOS "
+                            f"device {dev.name} on {decision.selected_node.node_id} "
+                            "without powering it off"
+                        ),
+                    )
+                )
+            else:
                 actions.append(
                     TopologyAction(
                         device_name=dev.name,
                         action="stop",
-                        node_id=node_id,
-                        backend=backend,
-                        reason=_sanitize_reason(f"Stop {dev.name} on {node_id} (fallback)"),
+                        node_id=decision.selected_node.node_id,
+                        backend=decision.selected_node.backend,
+                        reason=_sanitize_reason(
+                            f"Stop {dev.name} on {decision.selected_node.node_id}"
+                        ),
                     )
                 )
-                continue
-
-            routes.append(decision)
-            actions.append(
-                TopologyAction(
-                    device_name=dev.name,
-                    action="stop",
-                    node_id=decision.selected_node.node_id,
-                    backend=decision.selected_node.backend,
-                    reason=_sanitize_reason(f"Stop {dev.name} on {decision.selected_node.node_id}"),
-                )
-            )
 
     return TopologyPlan(
         project_name=clean_spec.project_name,
@@ -1224,9 +1287,53 @@ def _validate_device_state_entry(
     device_name = validate_fabric_slug(raw_device_name, f"{field_prefix}.device_name")
 
     raw_device_id = raw_entry.get("device_id")
-    if raw_device_id is None:
-        raw_device_id = raw_entry.get("udid") or device_name
-    device_id = _validate_required_state_token(raw_device_id, f"{field_prefix}.device_id")
+    raw_udid = raw_entry.get("udid")
+    if raw_device_id is not None:
+        explicit_id_source: object = raw_device_id
+        had_nonempty_explicit_id = isinstance(raw_device_id, str) and bool(raw_device_id.strip())
+    elif raw_udid is not None and not isinstance(raw_udid, str):
+        explicit_id_source = raw_udid
+        had_nonempty_explicit_id = False
+    elif isinstance(raw_udid, str) and raw_udid.strip():
+        explicit_id_source = raw_udid
+        had_nonempty_explicit_id = True
+    else:
+        explicit_id_source = device_name
+        had_nonempty_explicit_id = False
+    device_id = _validate_required_state_token(explicit_id_source, f"{field_prefix}.device_id")
+    if raw_device_id is not None and raw_udid is not None:
+        if not isinstance(raw_udid, str):
+            raise FabricError(
+                f"Invalid {field_prefix}.udid: expected string, got {type(raw_udid).__name__}"
+            )
+        if raw_udid.strip():
+            clean_udid = _validate_required_state_token(raw_udid, f"{field_prefix}.udid")
+            if _normalize_physical_id(device_id) != _normalize_physical_id(clean_udid):
+                raise FabricError(
+                    f"Contradictory {field_prefix} identifiers: device_id={device_id!r} "
+                    f"disagrees with udid={clean_udid!r}"
+                )
+    if "device_id_kind" not in raw_entry:
+        # Only legacy rows lack provenance. Never infer a UUID from a damaged tag.
+        device_id_kind = (
+            "uuid"
+            if had_nonempty_explicit_id
+            and device_id != device_name
+            and is_uuid_identifier(device_id)
+            else "name"
+        )
+    else:
+        raw_kind = raw_entry["device_id_kind"]
+        if (
+            not isinstance(raw_kind, str)
+            or raw_kind not in ("name", "uuid")
+            or (
+                raw_kind == "uuid"
+                and (not had_nonempty_explicit_id or not is_uuid_identifier(device_id))
+            )
+        ):
+            raise FabricError(f"Invalid {field_prefix}.device_id_kind for recorded device ID")
+        device_id_kind = raw_kind
 
     node_id = validate_fabric_slug(raw_entry.get("node_id"), f"{field_prefix}.node_id")
     raw_backend = raw_entry.get("backend")
@@ -1252,6 +1359,12 @@ def _validate_device_state_entry(
     )
     raw_state = raw_entry.get("state", "running")
     state_str = _validate_required_state_token(raw_state, f"{field_prefix}.state")
+    raw_unconfirmed = raw_entry.get("ownership_unconfirmed", False)
+    if not isinstance(raw_unconfirmed, bool):
+        raise FabricError(
+            f"Invalid {field_prefix}.ownership_unconfirmed: expected boolean, "
+            f"got {type(raw_unconfirmed).__name__}"
+        )
 
     raw_updated = raw_entry.get("updated_at")
     if raw_updated is None:
@@ -1267,9 +1380,10 @@ def _validate_device_state_entry(
         cleaned_updated = raw_updated.strip()
         updated_at = cleaned_updated if cleaned_updated else (fallback_updated_at or utc_now_iso())
 
-    return {
+    entry: dict[str, Any] = {
         "device_name": device_name,
         "device_id": device_id,
+        "device_id_kind": device_id_kind,
         "node_id": node_id,
         "backend": backend.value,
         "platform": platform,
@@ -1279,6 +1393,9 @@ def _validate_device_state_entry(
         "state": state_str,
         "updated_at": updated_at,
     }
+    if raw_unconfirmed:
+        entry["ownership_unconfirmed"] = True
+    return entry
 
 
 def _validate_and_normalize_topology_state(
@@ -1582,14 +1699,19 @@ def _build_device_state_entry(
     dev: DeviceSpec,
     *,
     device_id: str,
+    device_id_kind: str = "name",
     node_id: str,
     backend: BackendKind,
     timestamp: str,
     state: str = "running",
+    ownership_unconfirmed: bool = False,
 ) -> dict[str, Any]:
-    return {
+    entry: dict[str, Any] = {
         "device_name": dev.name,
         "device_id": device_id,
+        "device_id_kind": (
+            "uuid" if device_id_kind == "uuid" and is_uuid_identifier(device_id) else "name"
+        ),
         "node_id": node_id,
         "backend": backend.value,
         "platform": dev.platform,
@@ -1599,6 +1721,9 @@ def _build_device_state_entry(
         "state": state,
         "updated_at": timestamp,
     }
+    if ownership_unconfirmed:
+        entry["ownership_unconfirmed"] = True
+    return entry
 
 
 def _check_recovery_capacity(
@@ -1674,46 +1799,75 @@ def _prior_records_for_name(
     return [rec for rec in prior_owned_devices.values() if rec["device_name"] == dev_name]
 
 
-def _resolve_transition_device_id(transition: Mapping[str, Any], fallback_id: str) -> str:
-    """Resolve a concrete physical device ID from a driver's ``last_boot_transition`` dict."""
-    for key in ("udid", "device"):
-        raw = transition.get(key)
-        if isinstance(raw, str):
-            cleaned = raw.strip()
-            if (
-                cleaned
-                and "\x00" not in cleaned
-                and not has_control_chars(cleaned)
-                and not has_surrogates(cleaned)
-            ):
-                return cleaned
-    return fallback_id
+def _clean_transition_token(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned or has_control_chars(cleaned) or has_surrogates(cleaned):
+        return None
+    return cleaned
+
+
+def _resolve_transition_device_target(
+    transition: Mapping[str, Any],
+    fallback_id: str,
+    *,
+    fallback_is_verified_uuid: bool = False,
+    embedded_transition: Mapping[str, Any] | None = None,
+) -> tuple[str, bool] | None:
+    """Resolve ``(target_id, is_verified_uuid)`` from transition metadata, or ``None``."""
+    explicit_ids: list[str] = []
+    sources: list[Mapping[str, Any]] = [transition]
+    if isinstance(embedded_transition, Mapping) and embedded_transition is not transition:
+        sources.append(embedded_transition)
+    for src in sources:
+        for key in ("udid", "device_id", "device_uuid"):
+            cleaned = _clean_transition_token(src.get(key))
+            if cleaned is not None:
+                explicit_ids.append(cleaned)
+    if explicit_ids:
+        norm_ids = {_normalize_physical_id(tok) for tok in explicit_ids}
+        if len(norm_ids) > 1:
+            return None
+        chosen = explicit_ids[0]
+        return chosen, is_uuid_identifier(chosen)
+    dev_tok = _clean_transition_token(transition.get("device"))
+    if dev_tok is not None:
+        return dev_tok, bool(
+            fallback_is_verified_uuid
+            and _normalize_physical_id(dev_tok) == _normalize_physical_id(fallback_id)
+            and is_uuid_identifier(dev_tok)
+        )
+    return fallback_id, bool(fallback_is_verified_uuid and is_uuid_identifier(fallback_id))
 
 
 def _extract_result_udid(res: DriverActionResult | None) -> str | None:
-    """Extract a physical device ID from ``data['udid']`` and/or ``data['device_id']``.
+    """Extract a physical device ID from ``udid``, ``device_id``, and/or ``device_uuid``.
 
-    Raises :class:`FabricError` if both keys are non-empty strings whose normalized
+    Raises :class:`FabricError` if multiple keys are non-empty strings whose normalized
     physical identities disagree.
     """
     if res is None or not isinstance(res.data, dict):
         return None
-    raw_udid = res.data.get("udid")
-    udid_val = raw_udid.strip() if isinstance(raw_udid, str) and raw_udid.strip() else None
-    raw_device_id = res.data.get("device_id")
-    dev_id_val = (
-        raw_device_id.strip() if isinstance(raw_device_id, str) and raw_device_id.strip() else None
-    )
-    if udid_val is not None and dev_id_val is not None:
-        if _normalize_physical_id(udid_val) != _normalize_physical_id(dev_id_val):
-            raise FabricError(
-                f"Driver device identity mismatch in {res.action or 'action'} for "
-                f"{res.device or '<unknown>'!r}: udid={udid_val!r} disagrees with "
-                f"device_id={dev_id_val!r}",
-                hint="Ensure the driver reports a single consistent physical device identifier.",
-            )
-        return udid_val
-    return udid_val if udid_val is not None else dev_id_val
+    found: list[tuple[str, str]] = []
+    for key in ("udid", "device_id", "device_uuid"):
+        raw = res.data.get(key)
+        if isinstance(raw, str) and raw.strip():
+            found.append((key, raw.strip()))
+    if not found:
+        return None
+    norm_vals = {_normalize_physical_id(val) for _key, val in found}
+    if len(norm_vals) > 1:
+        k0, v0 = found[0]
+        k1, v1 = next(
+            (k, v) for k, v in found[1:] if _normalize_physical_id(v) != _normalize_physical_id(v0)
+        )
+        raise FabricError(
+            f"Driver device identity mismatch in {res.action or 'action'} for "
+            f"{res.device or '<unknown>'!r}: {k0}={v0!r} disagrees with {k1}={v1!r}",
+            hint="Ensure the driver reports a single consistent physical device identifier.",
+        )
+    return found[0][1]
 
 
 def _extract_device_id(
@@ -1756,6 +1910,25 @@ def _is_ensure_already_running(result: DriverActionResult) -> bool:
     return isinstance(raw_state, str) and raw_state.strip().lower() in {"booted", "running"}
 
 
+def _is_ensure_observed_not_running(result: DriverActionResult) -> bool:
+    """Return True iff ``ensure_device`` positively observed a non-running state."""
+    if _is_ensure_already_running(result):
+        return False
+    data = result.data if isinstance(result.data, dict) else {}
+    for key in ("state", "prior_state"):
+        raw = data.get(key)
+        if isinstance(raw, str) and raw.strip().lower() in {
+            "shutdown",
+            "stopped",
+            "absent",
+            "frozen",
+            "paused",
+            "creating",
+        }:
+            return True
+    return False
+
+
 def _is_partial_boot_result(result: DriverActionResult) -> bool:
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
@@ -1764,25 +1937,194 @@ def _is_partial_boot_result(result: DriverActionResult) -> bool:
     return data.get("partial_boot") is True or transition == "partial_boot"
 
 
-def _should_rollback_boot_result(result: DriverActionResult) -> bool:
-    """Return True iff ``result`` indicates this run actually started/thawed/woke/partial-booted."""
+def _boot_result_cleaned_up(data: Mapping[str, Any]) -> bool:
+    if data.get("cleanup_succeeded") is True:
+        return True
+    boot_transition = data.get("boot_transition")
+    return isinstance(boot_transition, Mapping) and boot_transition.get("cleanup_succeeded") is True
+
+
+def _forbids_stop_rollback(data: Mapping[str, Any]) -> bool:
+    """Return True when rollback via name-based ``stop_device`` is forbidden.
+
+    Covers both failed suspended resumes (where ``tart stop`` would discard saved VM state)
+    and live boots whose release publication succeeded or is inconclusive (where another
+    caller may have already adopted the running VM).
+    """
+    if data.get("published_live") is True or data.get("preserve_saved_state") is True:
+        return True
+    boot_transition = data.get("boot_transition")
+    return isinstance(boot_transition, Mapping) and (
+        boot_transition.get("published_live") is True
+        or boot_transition.get("preserve_saved_state") is True
+    )
+
+
+def _extract_scoped_boot_udid(
+    res: DriverActionResult | None,
+    transition_rec: Mapping[str, Any] | None = None,
+    *,
+    top_id: str | None = None,
+    top_id_preextracted: bool = False,
+) -> str | None:
+    """Extract physical device ID from ``res`` and its scoped ``transition_rec``, failing closed."""
+    data = res.data if (res is not None and isinstance(res.data, Mapping)) else {}
+    if (
+        isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True
+    ) or data.get("boot_op_id_conflict") is True:
+        raise FabricError(
+            f"Driver boot transition operation ID mismatch in {res.action if res else 'boot'} "
+            f"for {res.device if res else '<unknown>'!r}"
+        )
+    raw_op_id = data.get("boot_op_id")
+    clean_op_id = raw_op_id if isinstance(raw_op_id, str) and raw_op_id else None
+    embedded_rec = data.get("boot_transition")
+    effective_rec = (
+        transition_rec
+        if isinstance(transition_rec, Mapping)
+        else (embedded_rec if isinstance(embedded_rec, Mapping) else None)
+    )
+    records_to_check: list[tuple[str, Mapping[str, Any]]] = []
+    if isinstance(embedded_rec, Mapping):
+        records_to_check.append(("boot_transition", embedded_rec))
+    if isinstance(effective_rec, Mapping) and effective_rec is not embedded_rec:
+        records_to_check.append(("transition", effective_rec))
+    if clean_op_id is not None:
+        nested_boot = data.get("boot")
+        if isinstance(nested_boot, Mapping):
+            boot_op = nested_boot.get("op_id")
+            if boot_op is not None and (not isinstance(boot_op, str) or boot_op != clean_op_id):
+                raise FabricError(
+                    f"Driver boot transition op_id {boot_op!r} disagrees with "
+                    f"boot_op_id {clean_op_id!r}"
+                )
+        for _label, rec in records_to_check:
+            rec_op = rec.get("op_id")
+            if rec_op is not None and (not isinstance(rec_op, str) or rec_op != clean_op_id):
+                raise FabricError(
+                    f"Driver boot transition op_id {rec_op!r} disagrees with "
+                    f"boot_op_id {clean_op_id!r}"
+                )
+    resolved_top_id = top_id if top_id_preextracted else _extract_result_udid(res)
+    found: list[tuple[str, str]] = []
+    if resolved_top_id is not None:
+        found.append(("result", resolved_top_id))
+    if res is not None and res.backend is BackendKind.LINUX_X86SIM:
+        report = inspect_x86sim_boot(data)
+        if report.conflict:
+            raise FabricError("Driver device identity mismatch in simulator boot result")
+        if report.uuid:
+            found.append(("boot", report.uuid))
+    for label, rec in records_to_check:
+        for key in ("udid", "device_id", "device_uuid"):
+            raw = rec.get(key)
+            if isinstance(raw, str) and raw.strip():
+                found.append((f"{label}.{key}", raw.strip()))
+    if not found:
+        return None
+    norm_vals = {_normalize_physical_id(val) for _k, val in found}
+    if len(norm_vals) > 1:
+        k0, v0 = found[0]
+        k1, v1 = next(
+            (k, v) for k, v in found[1:] if _normalize_physical_id(v) != _normalize_physical_id(v0)
+        )
+        raise FabricError(
+            f"Driver device identity mismatch in {res.action if res else 'boot'} for "
+            f"{res.device if res else '<unknown>'!r}: {k0}={v0!r} disagrees with {k1}={v1!r}",
+            hint="Ensure boot result and scoped transition report one consistent device identity.",
+        )
+    return resolved_top_id if resolved_top_id is not None else found[0][1]
+
+
+def _should_rollback_boot_result(
+    result: DriverActionResult,
+    *,
+    transition_rec: Mapping[str, Any] | None = None,
+    require_affirmative: bool = False,
+) -> bool:
+    """Return True iff ``result`` and its scoped transition authorize rollback of this run."""
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
+        return False
+    if is_rollback_unauthorized(data):
+        return False
+    if data.get("cleanup_succeeded") is True:
+        return False
+    if not result.ok and (_boot_result_cleaned_up(data) or _forbids_stop_rollback(data)):
         return False
     transition = data.get("lifecycle_transition")
     if isinstance(transition, str) and transition == "already_running":
         return False
+    wake_data = data.get("wake")
+    wake_action = wake_data.get("action") if isinstance(wake_data, dict) else None
+    if wake_action == "already_running":
+        return False
+    if "did_transition" in data:
+        outer_did = data.get("did_transition")
+        if outer_did is None or outer_did is False:
+            return False
+    try:
+        _extract_scoped_boot_udid(result, transition_rec)
+    except FabricError:
+        return False
+    embedded_rec = data.get("boot_transition")
+    effective_rec = (
+        transition_rec
+        if isinstance(transition_rec, Mapping)
+        else (embedded_rec if isinstance(embedded_rec, Mapping) else None)
+    )
+    records_to_check: list[Mapping[str, Any]] = []
+    if isinstance(embedded_rec, Mapping):
+        records_to_check.append(embedded_rec)
+    if isinstance(effective_rec, Mapping) and effective_rec is not embedded_rec:
+        records_to_check.append(effective_rec)
+    for rec in records_to_check:
+        if rec.get("rollback_unauthorized") is True:
+            return False
+        if rec.get("cleanup_succeeded") is True:
+            return False
+        if not result.ok and _forbids_stop_rollback(rec):
+            return False
+        if _is_prior_running(rec):
+            return False
+        rec_lifecycle = rec.get("lifecycle_transition")
+        if isinstance(rec_lifecycle, str) and rec_lifecycle == "already_running":
+            return False
+        rec_wake = rec.get("wake")
+        if isinstance(rec_wake, dict) and rec_wake.get("action") == "already_running":
+            return False
+        if "did_transition" in rec:
+            did_trans = rec.get("did_transition")
+            if did_trans is None:
+                return False
+            rec_is_authoritative = (
+                rec is embedded_rec
+                or (isinstance(rec.get("op_id"), str) and bool(rec.get("op_id")))
+                or rec.get("prior_state") != "unknown"
+            )
+            if did_trans is False and (
+                rec_is_authoritative or data.get("partial_boot") is not True
+            ):
+                return False
+    if isinstance(effective_rec, Mapping):
+        if effective_rec.get("did_transition") is True:
+            return True
+        if effective_rec.get("started_by_us") is True:
+            return True
+    if data.get("did_transition") is True:
+        return True
     if data.get("partial_boot") is True:
+        return True
+    if data.get("started_by_us") is True or (
+        "already_booted" in data and data.get("already_booted") is False
+    ):
         return True
     if isinstance(transition, str):
         return transition in _ROLLBACK_LIFECYCLE_TRANSITIONS
-    wake_data = data.get("wake")
-    if isinstance(wake_data, dict):
-        wake_action = wake_data.get("action")
-        if wake_action == "already_running":
-            return False
-        if wake_action in {"started", "resumed", "woken"}:
-            return True
+    if wake_action in {"started", "resumed", "woken"}:
+        return True
+    if require_affirmative:
+        return False
     return bool(result.ok)
 
 
@@ -2079,6 +2421,7 @@ def _rollback_and_persist_apply_state(
     state_loaded: bool,
     state_publication_attempted: bool,
     record_errors: bool,
+    unconfirmed_rollback_keys: Collection[_DeviceRecordKey] = (),
 ) -> None:
     """Run best-effort rollback, non-duplicating provenance append, and degraded state save."""
     rollback_keys = {
@@ -2099,7 +2442,55 @@ def _rollback_and_persist_apply_state(
                     continue
                 try:
                     rb_driver, _ = bound_local_drivers[(node_id, backend)]
-                    rb_res = rb_driver.stop_device(stop_target_id, dry_run=False)
+                    active_rb_rec = active_devices_state.get(target_key) or prior_owned_devices.get(
+                        target_key
+                    )
+                    if isinstance(active_rb_rec, Mapping) and "device_id_kind" in active_rb_rec:
+                        rb_by_uuid = active_rb_rec.get(
+                            "device_id_kind"
+                        ) == "uuid" and is_uuid_identifier(stop_target_id)
+                    else:
+                        rb_by_uuid = bool(
+                            stop_target_id != dev_name and is_uuid_identifier(stop_target_id)
+                        )
+                    if target_key in unconfirmed_rollback_keys or (
+                        backend is BackendKind.LINUX_X86SIM and not rb_by_uuid
+                    ):
+                        if record_errors:
+                            reason = (
+                                "missing confirmed boot transition evidence"
+                                if target_key in unconfirmed_rollback_keys
+                                else "missing verified simulator UUID provenance"
+                            )
+                            rb_err = _sanitize_error_message(
+                                f"Skipped automatic rollback stop for {backend.value} device "
+                                f"{dev_name!r} on {node_id}: {reason}"
+                            )
+                            results.append(
+                                DriverActionResult(
+                                    ok=False,
+                                    backend=backend,
+                                    node_id=node_id,
+                                    action="rollback-stop",
+                                    device=dev_name,
+                                    detail=rb_err,
+                                    data={
+                                        "rollback": True,
+                                        "dispatched": False,
+                                        "manual_recovery_required": True,
+                                    },
+                                )
+                            )
+                            errors.append(rb_err)
+                        rollback.failed.add(target_key)
+                        continue
+                    rb_res = call_driver_stop_device(
+                        rb_driver,
+                        stop_target_id,
+                        dry_run=False,
+                        by_uuid=rb_by_uuid,
+                        allow_ambiguous_cli=False,
+                    )
                 except (SimboxError, OSError) as exc:
                     if record_errors:
                         rb_err = _sanitize_error_message(
@@ -2261,6 +2652,7 @@ class _BootProvisionalTracker:
         rollback_targets: list[tuple[str, str, BackendKind, str]],
         active_devices_state: dict[_DeviceRecordKey, dict[str, Any]],
         executed_routes_by_device: dict[str, RouteDecision],
+        unconfirmed_rollback_keys: set[_DeviceRecordKey] | None = None,
     ) -> None:
         self._dev = dev
         self._act = act
@@ -2268,12 +2660,15 @@ class _BootProvisionalTracker:
         self._rollback_targets = rollback_targets
         self._active_devices_state = active_devices_state
         self._executed_routes_by_device = executed_routes_by_device
+        self._unconfirmed_rollback_keys = unconfirmed_rollback_keys
         self._had_prior_route = dev.name in executed_routes_by_device
         self._rollback_key: _DeviceRecordKey | None = None
         self._active_key: _DeviceRecordKey | None = None
 
     def remove_rollback(self) -> None:
         if self._rollback_key is not None:
+            if self._unconfirmed_rollback_keys is not None:
+                self._unconfirmed_rollback_keys.discard(self._rollback_key)
             for idx in range(len(self._rollback_targets) - 1, -1, -1):
                 r_name, r_id, r_backend, r_node = self._rollback_targets[idx]
                 if (
@@ -2284,10 +2679,17 @@ class _BootProvisionalTracker:
                     break
             self._rollback_key = None
 
-    def set_rollback(self, target_id: str) -> None:
+    def set_rollback(self, target_id: str, *, confirmed: bool = True) -> None:
         new_key = _make_device_record_key(
             self._dev.name, self._act.node_id, self._act.backend.value, target_id
         )
+        if self._unconfirmed_rollback_keys is not None:
+            if self._rollback_key is not None:
+                self._unconfirmed_rollback_keys.discard(self._rollback_key)
+            if confirmed:
+                self._unconfirmed_rollback_keys.discard(new_key)
+            else:
+                self._unconfirmed_rollback_keys.add(new_key)
         if self._rollback_key is not None:
             for idx in range(len(self._rollback_targets) - 1, -1, -1):
                 r_name, r_id, r_backend, r_node = self._rollback_targets[idx]
@@ -2315,7 +2717,14 @@ class _BootProvisionalTracker:
                 self._executed_routes_by_device.pop(self._dev.name, None)
             self._active_key = None
 
-    def set_active(self, target_id: str, *, state: str = "degraded") -> None:
+    def set_active(
+        self,
+        target_id: str,
+        *,
+        state: str = "degraded",
+        verified_uuid: bool = False,
+        ownership_unconfirmed: bool = False,
+    ) -> None:
         self.remove_active()
         key = _make_device_record_key(
             self._dev.name, self._act.node_id, self._act.backend.value, target_id
@@ -2323,10 +2732,12 @@ class _BootProvisionalTracker:
         entry = _build_device_state_entry(
             self._dev,
             device_id=target_id,
+            device_id_kind="uuid" if verified_uuid else "name",
             node_id=self._act.node_id,
             backend=self._act.backend,
             timestamp=utc_now_iso(),
             state=state,
+            ownership_unconfirmed=ownership_unconfirmed,
         )
         self._active_key = key
         self._active_devices_state[key] = entry
@@ -2338,14 +2749,73 @@ class _BootProvisionalTracker:
         *,
         driver: SimboxDriver,
         resolved_id: str,
+        resolved_is_verified_uuid: bool = False,
         other_owners_by_name: Mapping[tuple[str, str, str], str],
         other_owners_by_id: Mapping[tuple[str, str, str], str],
         prior_owned_devices: dict[_DeviceRecordKey, dict[str, Any]],
         clear_if_unknown: bool,
         created_by_ensure: bool = False,
+        boot_exc: BaseException | None = None,
     ) -> None:
-        transition = getattr(driver, "last_boot_transition", None)
-        if isinstance(transition, dict):
+        transition = resolve_boot_transition_record(
+            driver,
+            boot_res=None,
+            boot_exc=boot_exc,
+        )
+        embedded_exc_rec = (
+            getattr(boot_exc, "boot_transition", None) if boot_exc is not None else None
+        )
+        if isinstance(transition, Mapping) and transition.get("_op_id_conflict") is True:
+            self.remove_rollback()
+            self.remove_active()
+            return
+        if isinstance(embedded_exc_rec, Mapping):
+            raw_exc_op = getattr(boot_exc, "boot_op_id", None)
+            clean_exc_op = raw_exc_op if isinstance(raw_exc_op, str) and raw_exc_op else None
+            emb_op = embedded_exc_rec.get("op_id")
+            if (
+                clean_exc_op is not None
+                and emb_op is not None
+                and (not isinstance(emb_op, str) or emb_op != clean_exc_op)
+            ):
+                self.remove_rollback()
+                self.remove_active()
+                return
+            if (
+                _forbids_stop_rollback(embedded_exc_rec)
+                or is_rollback_unauthorized(embedded_exc_rec)
+                or _is_prior_running(embedded_exc_rec)
+                or embedded_exc_rec.get("cleanup_succeeded") is True
+            ):
+                self.remove_rollback()
+                self.remove_active()
+                if embedded_exc_rec.get("cleanup_succeeded") is True:
+                    cleaned_target = _resolve_transition_device_target(
+                        transition if isinstance(transition, Mapping) else embedded_exc_rec,
+                        resolved_id,
+                        fallback_is_verified_uuid=resolved_is_verified_uuid,
+                        embedded_transition=embedded_exc_rec,
+                    )
+                    if cleaned_target is not None:
+                        prior_owned_devices.pop(
+                            _make_device_record_key(
+                                self._dev.name,
+                                self._act.node_id,
+                                self._act.backend.value,
+                                cleaned_target[0],
+                            ),
+                            None,
+                        )
+                return
+        if isinstance(transition, Mapping):
+            if transition.get("_op_id_conflict") is True:
+                self.remove_rollback()
+                self.remove_active()
+                return
+            if _forbids_stop_rollback(transition) or is_rollback_unauthorized(transition):
+                self.remove_rollback()
+                self.remove_active()
+                return
             did_transition = transition.get("did_transition")
             attempted = transition.get("attempted") is True
             if did_transition is False:
@@ -2358,7 +2828,27 @@ class _BootProvisionalTracker:
                     self.remove_active()
                     return
             if did_transition is True:
-                trans_id = _resolve_transition_device_id(transition, resolved_id)
+                resolved_target = _resolve_transition_device_target(
+                    transition,
+                    resolved_id,
+                    fallback_is_verified_uuid=resolved_is_verified_uuid,
+                    embedded_transition=(
+                        embedded_exc_rec if isinstance(embedded_exc_rec, Mapping) else None
+                    ),
+                )
+                if resolved_target is None:
+                    self.remove_rollback()
+                    self.remove_active()
+                    return
+                trans_id, trans_verified = resolved_target
+                if (
+                    self._act.backend is BackendKind.LINUX_X86SIM
+                    and resolved_is_verified_uuid
+                    and _normalize_physical_id(trans_id) != _normalize_physical_id(resolved_id)
+                ):
+                    self.remove_rollback()
+                    self.remove_active()
+                    return
                 if transition.get("cleanup_succeeded") is True:
                     self.remove_rollback()
                     self.remove_active()
@@ -2389,7 +2879,7 @@ class _BootProvisionalTracker:
                 )
                 if trans_other_owner is None and trans_alias is None:
                     self.set_rollback(trans_id)
-                    self.set_active(trans_id, state="degraded")
+                    self.set_active(trans_id, state="degraded", verified_uuid=trans_verified)
                 else:
                     self.remove_rollback()
                     self.remove_active()
@@ -2403,9 +2893,13 @@ class _BootProvisionalTracker:
         *,
         boot_res: DriverActionResult,
         resolved_id: str,
+        resolved_is_verified_uuid: bool = False,
         other_owners_by_name: Mapping[tuple[str, str, str], str],
         other_owners_by_id: Mapping[tuple[str, str, str], str],
         prior_owned_devices: Mapping[_DeviceRecordKey, Mapping[str, Any]],
+        driver: SimboxDriver | None = None,
+        transition_rec: Mapping[str, Any] | None = None,
+        transition_resolved: bool = False,
     ) -> None:
         """Reconcile rollback and active ownership from ``boot_res`` on post-boot interrupt."""
         boot_mismatch = _node_id_mismatch_error(
@@ -2414,23 +2908,48 @@ class _BootProvisionalTracker:
             action="boot-device",
             device=self._dev.name,
         )
+        effective_transition = transition_rec
+        if not transition_resolved and driver is not None:
+            effective_transition = resolve_boot_transition_record(
+                driver, boot_res=boot_res, boot_exc=None
+            )
         boot_udid: str | None = None
         boot_self_id_conflict = False
         try:
-            boot_udid = _extract_result_udid(boot_res)
+            boot_udid = _extract_scoped_boot_udid(boot_res, effective_transition)
         except FabricError:
             boot_self_id_conflict = True
 
-        if boot_mismatch is not None or boot_self_id_conflict:
+        if (
+            boot_mismatch is not None
+            or boot_self_id_conflict
+            or (
+                self._act.backend is BackendKind.LINUX_X86SIM
+                and resolved_is_verified_uuid
+                and boot_udid is not None
+                and _normalize_physical_id(boot_udid) != _normalize_physical_id(resolved_id)
+            )
+        ):
             self.remove_rollback()
             self.remove_active()
             return
 
         target_id = boot_udid if boot_udid is not None else resolved_id
+        target_verified = bool(
+            (boot_udid is not None or resolved_is_verified_uuid) and is_uuid_identifier(target_id)
+        )
         target_key = _make_device_record_key(
             self._dev.name, self._act.node_id, self._act.backend.value, target_id
         )
-        if not _should_rollback_boot_result(boot_res):
+        prior_entry = prior_owned_devices.get(target_key)
+        prior_is_unconfirmed = (
+            isinstance(prior_entry, Mapping) and prior_entry.get("ownership_unconfirmed") is True
+        )
+        if not _should_rollback_boot_result(
+            boot_res,
+            transition_rec=effective_transition,
+            require_affirmative=prior_is_unconfirmed,
+        ):
             self.remove_rollback()
             self.remove_active()
             self._active_devices_state.pop(target_key, None)
@@ -2463,7 +2982,7 @@ class _BootProvisionalTracker:
 
         self.set_rollback(target_id)
         provisional_state = "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
-        self.set_active(target_id, state=provisional_state)
+        self.set_active(target_id, state=provisional_state, verified_uuid=target_verified)
 
 
 def _execute_apply_boot_step(
@@ -2482,6 +3001,7 @@ def _execute_apply_boot_step(
     rollback_targets: list[tuple[str, str, BackendKind, str]],
     results: list[DriverActionResult],
     errors: list[str],
+    unconfirmed_rollback_keys: set[_DeviceRecordKey] | None = None,
 ) -> bool:
     """Execute ensure + ownership verification + boot for one device; return True on success."""
     try:
@@ -2525,10 +3045,12 @@ def _execute_apply_boot_step(
 
     try:
         ensure_udid = _extract_result_udid(ensure_res)
+        ensure_device_path = extract_verified_result_device_path(ensure_res)
     except FabricError as exc:
         errors.append(_sanitize_error_message(str(exc)))
         return False
     resolved_id = ensure_udid if ensure_udid is not None else dev.name
+    resolved_is_verified_uuid = bool(ensure_udid is not None and is_uuid_identifier(resolved_id))
     _validate_resolved_device_ownership(
         project_name=clean_spec.project_name,
         dev_name=dev.name,
@@ -2543,12 +3065,21 @@ def _execute_apply_boot_step(
     )
 
     prior_recs = _prior_records_for_name(prior_owned_devices, dev.name)
+    prior_same_record = (
+        prior_recs[0]
+        if (
+            len(prior_recs) == 1
+            and prior_recs[0]["node_id"] == act.node_id
+            and prior_recs[0]["backend"] == act.backend.value
+            and _normalize_physical_id(str(prior_recs[0].get("device_id") or dev.name))
+            == _normalize_physical_id(resolved_id)
+        )
+        else None
+    )
+    ensure_observed_not_running = _is_ensure_observed_not_running(ensure_res)
     can_write_provisional_active = not prior_recs or (
-        len(prior_recs) == 1
-        and prior_recs[0]["node_id"] == act.node_id
-        and prior_recs[0]["backend"] == act.backend.value
-        and _normalize_physical_id(str(prior_recs[0].get("device_id") or dev.name))
-        == _normalize_physical_id(resolved_id)
+        prior_same_record is not None
+        and (prior_same_record.get("ownership_unconfirmed") is True or ensure_observed_not_running)
     )
     provisional = _BootProvisionalTracker(
         dev=dev,
@@ -2557,29 +3088,75 @@ def _execute_apply_boot_step(
         rollback_targets=rollback_targets,
         active_devices_state=active_devices_state,
         executed_routes_by_device=executed_routes_by_device,
+        unconfirmed_rollback_keys=unconfirmed_rollback_keys,
     )
 
     _init_driver_last_boot_transition(driver, resolved_id)
     created_by_ensure = ensure_res.data.get("created") is True
 
     boot_res: DriverActionResult | None = None
+    boot_transition_rec: Mapping[str, Any] | None = None
+    boot_transition_resolved = False
     post_boot_finalized = False
     try:
         try:
             if not _is_ensure_already_running(ensure_res):
-                provisional.set_rollback(resolved_id)
+                # Prior non-running observations from ensure_device cannot alone authorize an
+                # automatic stop after a race; keep provisional tracking unconfirmed until the
+                # boot call itself confirms a lifecycle transition.
+                provisional.set_rollback(resolved_id, confirmed=False)
                 if can_write_provisional_active:
-                    provisional.set_active(resolved_id, state="degraded")
-            boot_res = driver.boot_device(resolved_id, preset=dev.preset, dry_run=False)
+                    provisional.set_active(
+                        resolved_id,
+                        state="degraded",
+                        verified_uuid=resolved_is_verified_uuid,
+                        ownership_unconfirmed=True,
+                    )
+            if act.backend is BackendKind.LINUX_X86SIM:
+                captured_boot_fn = driver.boot_device
+                try:
+                    boot_sig = inspect.signature(captured_boot_fn)
+                except (TypeError, ValueError):
+                    boot_sig = None
+                boot_params = boot_sig.parameters if boot_sig is not None else {}
+                x86sim_forwarding = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in boot_params.values()
+                )
+                accepts_uuid_pin = x86sim_forwarding or (
+                    (uuid_p := boot_params.get("expected_uuid")) is not None
+                    and uuid_p.kind
+                    in (
+                        inspect.Parameter.KEYWORD_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                )
+                if (resolved_is_verified_uuid and accepts_uuid_pin) or (
+                    ensure_device_path is not None
+                ):
+                    boot_res = call_driver_boot_device(
+                        driver,
+                        dev.name,
+                        preset=dev.preset,
+                        dry_run=False,
+                        expected_uuid=(resolved_id if resolved_is_verified_uuid else None),
+                        expected_device_path=ensure_device_path,
+                        boot_fn=captured_boot_fn,
+                    )
+                else:
+                    boot_res = captured_boot_fn(resolved_id, preset=dev.preset, dry_run=False)
+            else:
+                boot_res = driver.boot_device(resolved_id, preset=dev.preset, dry_run=False)
         except (SimboxError, OSError) as exc:
             provisional.reconcile_boot_exception(
                 driver=driver,
                 resolved_id=resolved_id,
+                resolved_is_verified_uuid=resolved_is_verified_uuid,
                 other_owners_by_name=other_owners_by_name,
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,
                 clear_if_unknown=True,
                 created_by_ensure=created_by_ensure,
+                boot_exc=exc,
             )
             err_msg = _sanitize_error_message(
                 f"boot-device failed for {dev.name!r} on {act.node_id}: {exc}"
@@ -2597,15 +3174,17 @@ def _execute_apply_boot_step(
             )
             errors.append(err_msg)
             return False
-        except BaseException:
+        except BaseException as exc:
             provisional.reconcile_boot_exception(
                 driver=driver,
                 resolved_id=resolved_id,
+                resolved_is_verified_uuid=resolved_is_verified_uuid,
                 other_owners_by_name=other_owners_by_name,
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,
                 clear_if_unknown=False,
                 created_by_ensure=created_by_ensure,
+                boot_exc=exc,
             )
             raise
 
@@ -2619,8 +3198,18 @@ def _execute_apply_boot_step(
         boot_udid: str | None = None
         udid_mismatch: str | None = None
         boot_self_id_conflict = False
+        boot_transition_rec = resolve_boot_transition_record(
+            driver, boot_res=boot_res, boot_exc=None
+        )
+        boot_transition_resolved = True
         try:
-            boot_udid = _extract_result_udid(boot_res)
+            top_boot_udid = _extract_result_udid(boot_res)
+            boot_udid = _extract_scoped_boot_udid(
+                boot_res,
+                boot_transition_rec,
+                top_id=top_boot_udid,
+                top_id_preextracted=True,
+            )
         except FabricError as exc:
             udid_mismatch = _sanitize_error_message(str(exc))
             boot_self_id_conflict = True
@@ -2637,6 +3226,9 @@ def _execute_apply_boot_step(
             )
 
         device_id = boot_udid if boot_udid is not None else resolved_id
+        device_id_is_verified_uuid = bool(
+            (boot_udid is not None or ensure_udid is not None) and is_uuid_identifier(device_id)
+        )
 
         if boot_self_id_conflict:
             # Contradictory udid vs device_id leaves physical identity ambiguous: never
@@ -2728,13 +3320,17 @@ def _execute_apply_boot_step(
                     boot_mismatch is None
                     and other_owner is None
                     and alias_dev is None
-                    and _should_rollback_boot_result(boot_res)
+                    and _should_rollback_boot_result(boot_res, transition_rec=boot_transition_rec)
                 ):
                     provisional.set_rollback(device_id)
                     provisional_state = (
                         "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
                     )
-                    provisional.set_active(device_id, state=provisional_state)
+                    provisional.set_active(
+                        device_id,
+                        state=provisional_state,
+                        verified_uuid=device_id_is_verified_uuid,
+                    )
                 post_boot_finalized = True
                 raise FabricError(
                     f"Cannot reapply project {clean_spec.project_name!r}: device {dev.name!r} "
@@ -2757,7 +3353,11 @@ def _execute_apply_boot_step(
         if udid_mismatch is not None:
             provisional.remove_rollback()
             provisional.remove_active()
-            if boot_udid is not None and _should_rollback_boot_result(boot_res):
+            if (
+                act.backend is not BackendKind.LINUX_X86SIM
+                and boot_udid is not None
+                and _should_rollback_boot_result(boot_res, transition_rec=boot_transition_rec)
+            ):
                 boot_other_owner = _lookup_other_project_owner(
                     node_id=act.node_id,
                     backend_value=act.backend.value,
@@ -2778,19 +3378,37 @@ def _execute_apply_boot_step(
                     provisional_state = (
                         "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
                     )
-                    provisional.set_active(boot_udid, state=provisional_state)
+                    provisional.set_active(
+                        boot_udid,
+                        state=provisional_state,
+                        verified_uuid=is_uuid_identifier(boot_udid),
+                    )
                     resolved_device_ids[dev.name] = boot_udid
             errors.append(udid_mismatch)
             post_boot_finalized = True
             return False
 
-        if _should_rollback_boot_result(boot_res):
+        final_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, device_id)
+        prior_entry = prior_owned_devices.get(final_key)
+        prior_is_unconfirmed = (
+            isinstance(prior_entry, Mapping) and prior_entry.get("ownership_unconfirmed") is True
+        )
+        did_confirm_transition = _should_rollback_boot_result(
+            boot_res,
+            transition_rec=boot_transition_rec,
+            require_affirmative=prior_is_unconfirmed,
+        )
+        if did_confirm_transition:
             provisional.set_rollback(device_id)
             if not boot_res.ok:
                 provisional_state = (
                     "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
                 )
-                provisional.set_active(device_id, state=provisional_state)
+                provisional.set_active(
+                    device_id,
+                    state=provisional_state,
+                    verified_uuid=device_id_is_verified_uuid,
+                )
                 resolved_device_ids[dev.name] = device_id
                 errors.append(
                     _sanitize_error_message(
@@ -2814,13 +3432,18 @@ def _execute_apply_boot_step(
                 return False
 
         provisional.remove_active()
-        final_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, device_id)
+        preserve_unconfirmed = not did_confirm_transition and (
+            prior_is_unconfirmed or ensure_observed_not_running
+        )
         active_devices_state[final_key] = _build_device_state_entry(
             dev,
             device_id=device_id,
+            device_id_kind="uuid" if device_id_is_verified_uuid else "name",
             node_id=act.node_id,
             backend=act.backend,
             timestamp=utc_now_iso(),
+            state="degraded" if preserve_unconfirmed else "running",
+            ownership_unconfirmed=preserve_unconfirmed,
         )
         resolved_device_ids[dev.name] = device_id
         if route is not None:
@@ -2832,9 +3455,13 @@ def _execute_apply_boot_step(
             provisional.reconcile_post_boot_interrupt(
                 boot_res=boot_res,
                 resolved_id=resolved_id,
+                resolved_is_verified_uuid=resolved_is_verified_uuid,
                 other_owners_by_name=other_owners_by_name,
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,
+                driver=driver,
+                transition_rec=boot_transition_rec,
+                transition_resolved=boot_transition_resolved,
             )
         raise
 
@@ -3018,6 +3645,7 @@ def apply_topology(
     results: list[DriverActionResult] = []
     errors: list[str] = []
     rollback_targets: list[tuple[str, str, BackendKind, str]] = []
+    unconfirmed_rollback_keys: set[_DeviceRecordKey] = set()
     active_devices_state: dict[_DeviceRecordKey, dict[str, Any]] = {}
     resolved_device_ids: dict[str, str] = {}
     executed_routes_by_device: dict[str, RouteDecision] = {}
@@ -3050,6 +3678,7 @@ def apply_topology(
             state_loaded=state_loaded,
             state_publication_attempted=state_publication_attempted,
             record_errors=record_errors,
+            unconfirmed_rollback_keys=unconfirmed_rollback_keys,
         )
 
     fabric_dir = _fabric_dir(clean_paths)
@@ -3124,6 +3753,7 @@ def apply_topology(
                     rollback_targets=rollback_targets,
                     results=results,
                     errors=errors,
+                    unconfirmed_rollback_keys=unconfirmed_rollback_keys,
                 )
                 if not ok_step:
                     break
@@ -3162,6 +3792,7 @@ def apply_topology(
                     "degraded"
                     if any(
                         rec.get("state") in {"partial_boot", "degraded"}
+                        or rec.get("ownership_unconfirmed") is True
                         for rec in merged_project_devices.values()
                     )
                     else "active"
@@ -3264,6 +3895,7 @@ def _plan_teardown_from_state(
 
     # Refuse ambiguous shared device identity across projects and unbound/offline/colliding nodes.
     actions: list[TopologyAction] = []
+    warnings: list[str] = []
     ordered_targets = list(reversed(owned_devices))
     for rec in ordered_targets:
         dev_name = rec["device_name"]
@@ -3285,6 +3917,80 @@ def _plan_teardown_from_state(
             )
 
         selected_supplied = supplied_by_key.get((node_id, backend))
+        if rec.get("ownership_unconfirmed") is True:
+            if node_id in _configured_disabled_node_ids(spec):
+                raise FabricError(
+                    f"Cannot execute 'stop' for device {dev_name!r} on node "
+                    f"{node_id!r} ({backend.value}): node is disabled (enabled=false) in spec",
+                    hint=(
+                        "Re-enable the node in simbox.toml or remove 'enabled = false' "
+                        "before executing."
+                    ),
+                )
+            if node_id in _configured_remote_node_ids(spec):
+                raise FabricError(
+                    f"Cannot execute 'stop' for device {dev_name!r} on node "
+                    f"{node_id!r} ({backend.value}): node is configured as remote in spec",
+                    hint=(
+                        "Use remote mesh teardown or remove remote configuration "
+                        "for local teardown."
+                    ),
+                )
+            warnings.append(
+                sanitize_warning(
+                    f"Excluding {dev_name!r} (id={dev_id}) on {node_id} from automatic teardown "
+                    "because boot transition ownership is unconfirmed."
+                )
+            )
+            actions.append(
+                TopologyAction(
+                    device_name=dev_name,
+                    action="noop",
+                    node_id=node_id,
+                    backend=backend,
+                    reason=_sanitize_reason(
+                        f"Skip automatic stop for {dev_name} (id={dev_id}) on {node_id}: "
+                        "boot transition ownership is unconfirmed and requires manual verification"
+                    ),
+                )
+            )
+            continue
+
+        if backend is BackendKind.PHYSICAL_IOS:
+            # Externally managed physical iOS devices are never powered off by teardown;
+            # validate disabled/remote policy only and release persisted topology ownership.
+            if node_id in _configured_disabled_node_ids(spec):
+                raise FabricError(
+                    f"Cannot execute 'stop' for device {dev_name!r} on node "
+                    f"{node_id!r} ({backend.value}): node is disabled (enabled=false) in spec",
+                    hint=(
+                        "Re-enable the node in simbox.toml or remove 'enabled = false' "
+                        "before executing."
+                    ),
+                )
+            if node_id in _configured_remote_node_ids(spec):
+                raise FabricError(
+                    f"Cannot execute 'stop' for device {dev_name!r} on node "
+                    f"{node_id!r} ({backend.value}): node is configured as remote in spec",
+                    hint=(
+                        "Use remote mesh teardown or remove remote configuration "
+                        "for local teardown."
+                    ),
+                )
+            actions.append(
+                TopologyAction(
+                    device_name=dev_name,
+                    action="noop",
+                    node_id=node_id,
+                    backend=backend,
+                    reason=_sanitize_reason(
+                        f"Release topology ownership of externally managed physical iOS device "
+                        f"{dev_name} (id={dev_id}) on {node_id} without powering it off"
+                    ),
+                )
+            )
+            continue
+
         _validate_local_driver_binding(
             bound_local_drivers,
             node_id=node_id,
@@ -3312,7 +4018,7 @@ def _plan_teardown_from_state(
         project_name=spec.project_name,
         actions=tuple(actions),
         routes=(),
-        warnings=(),
+        warnings=tuple(warnings),
     )
     return plan, ordered_targets
 
@@ -3362,10 +4068,11 @@ def teardown_topology(
         results: list[DriverActionResult] = []
         errors: list[str] = []
         confirmed_stopped: set[_DeviceRecordKey] = set()
+        pending_detach_indices: list[tuple[int, str, str, str]] = []
 
-        def _persist_teardown_state(*, record_errors: bool) -> None:
+        def _persist_teardown_state(*, record_errors: bool) -> bool:
             if dry_run or not ordered_targets:
-                return
+                return True
             projects: dict[str, Any] = (
                 dict(existing_state.get("projects", {})) if existing_state else {}
             )
@@ -3399,12 +4106,15 @@ def teardown_topology(
             }
             try:
                 _write_topology_state_unlocked(clean_paths, updated_payload)
+                return True
             except (FabricError, OSError) as exc:
                 if record_errors:
                     errors.append(_sanitize_error_message(str(exc)))
+                return False
             except Exception:
                 if record_errors:
                     raise
+                return False
 
         try:
             for rec in ordered_targets:
@@ -3412,10 +4122,77 @@ def teardown_topology(
                 target_id = rec["device_id"] or dev_name
                 node_id = rec["node_id"]
                 backend = BackendKind(rec["backend"])
+                if rec.get("ownership_unconfirmed") is True:
+                    err_msg = _sanitize_error_message(
+                        f"Skipped automatic teardown stop for {dev_name!r} ({target_id}) on "
+                        f"{node_id}: boot transition ownership is unconfirmed and requires "
+                        "manual verification"
+                    )
+                    results.append(
+                        DriverActionResult(
+                            ok=False,
+                            backend=backend,
+                            node_id=node_id,
+                            action="stop-device",
+                            device=dev_name,
+                            detail=err_msg,
+                            data={
+                                "dispatched": False,
+                                "dry_run": dry_run,
+                                "ownership_unconfirmed": True,
+                                "manual_recovery_required": True,
+                                "device_id": target_id,
+                            },
+                        )
+                    )
+                    errors.append(err_msg)
+                    continue
+                if backend is BackendKind.PHYSICAL_IOS:
+                    # Physical iOS devices are non-destructive and externally managed:
+                    # release persisted topology ownership without invoking stop_device().
+                    release_res = DriverActionResult(
+                        ok=True,
+                        backend=backend,
+                        node_id=node_id,
+                        action="detach-device",
+                        device=dev_name,
+                        detail=(
+                            f"Dry-run: would release topology ownership of externally managed "
+                            f"physical iOS device {dev_name!r} without powering it off"
+                            if dry_run
+                            else (
+                                f"Released topology ownership of externally managed physical iOS "
+                                f"device {dev_name!r} without powering it off"
+                            )
+                        ),
+                        data={
+                            "non_destructive": True,
+                            "action": "released",
+                            "device_id": target_id,
+                            "dry_run": dry_run,
+                        },
+                    )
+                    results.append(release_res)
+                    if not dry_run:
+                        pending_detach_indices.append(
+                            (len(results) - 1, dev_name, node_id, target_id)
+                        )
+                    confirmed_stopped.add(_device_record_key(rec))
+                    continue
+
                 driver, _ = bound_local_drivers[(node_id, backend)]
 
                 try:
-                    stop_res = driver.stop_device(target_id, dry_run=dry_run)
+                    stop_by_uuid = rec.get("device_id_kind") == "uuid" and is_uuid_identifier(
+                        target_id
+                    )
+                    stop_res = call_driver_stop_device(
+                        driver,
+                        target_id,
+                        dry_run=dry_run,
+                        by_uuid=stop_by_uuid,
+                        allow_ambiguous_cli=False,
+                    )
                 except (SimboxError, OSError) as exc:
                     err_msg = _sanitize_error_message(
                         f"stop-device failed for {dev_name!r} on {node_id}: {exc}"
@@ -3457,7 +4234,26 @@ def teardown_topology(
                 _persist_teardown_state(record_errors=False)
             raise
 
-        _persist_teardown_state(record_errors=True)
+        persisted_ok = _persist_teardown_state(record_errors=True)
+        if not persisted_ok and pending_detach_indices:
+            for idx, dev_name, node_id, target_id in pending_detach_indices:
+                results[idx] = DriverActionResult(
+                    ok=False,
+                    backend=BackendKind.PHYSICAL_IOS,
+                    node_id=node_id,
+                    action="detach-device",
+                    device=dev_name,
+                    detail=(
+                        f"Ownership release for externally managed physical iOS device "
+                        f"{dev_name!r} was not confirmed because saving topology state failed"
+                    ),
+                    data={
+                        "non_destructive": True,
+                        "action": "release_failed",
+                        "device_id": target_id,
+                        "dry_run": dry_run,
+                    },
+                )
 
         return TopologyApplyResult(
             ok=not errors,

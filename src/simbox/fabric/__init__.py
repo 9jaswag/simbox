@@ -13,6 +13,11 @@ from simbox.fabric.cas_transfer import (
     unpack_and_import_artifact_archive,
     validate_cas_artifact_id,
 )
+from simbox.fabric.darwin_host import (
+    DarwinHardwareCheck,
+    probe_darwin_hardware_provenance,
+    probe_darwin_memory_gb,
+)
 from simbox.fabric.drivers import (
     LinuxKvmVmDriver,
     LinuxX86SimDriver,
@@ -223,6 +228,7 @@ __all__ = [
     "ArtifactManifest",
     "ArtifactStore",
     "BackendKind",
+    "DarwinHardwareCheck",
     "DecodedRgbaImage",
     "DeviceSpec",
     "DivergenceKind",
@@ -328,6 +334,8 @@ __all__ = [
     "parse_project_spec_toml",
     "plan_fabric_step",
     "plan_topology",
+    "probe_darwin_hardware_provenance",
+    "probe_darwin_memory_gb",
     "probe_interop_status",
     "probe_xtool_status",
     "reconcile_boot_ownership",

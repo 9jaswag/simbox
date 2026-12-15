@@ -74,6 +74,7 @@ class _FakeSweepDriver:
         stop_ok: bool = True,
         stop_detail: str = "",
         supported_runtimes: tuple[str, ...] = (),
+        boot_udid: str | None = "11111111-aaaa-4bbb-8ccc-111111111111",
     ) -> None:
         self.node_id = node_id
         self.already_booted = already_booted
@@ -84,6 +85,7 @@ class _FakeSweepDriver:
         self.stop_ok = stop_ok
         self.stop_detail = stop_detail
         self.supported_runtimes = supported_runtimes
+        self.boot_udid = boot_udid
         self.a11y_elements = (
             a11y_elements
             if a11y_elements is not None
@@ -106,6 +108,7 @@ class _FakeSweepDriver:
         self.current_posture = "default"
         self.last_boot_transition: dict[str, Any] | None = None
         self.calls: list[tuple[str, Any]] = []
+        self.stop_calls: list[tuple[str, bool | None, bool]] = []
 
     def probe_capabilities(self) -> NodeCapabilityManifest:
         return NodeCapabilityManifest(
@@ -145,16 +148,19 @@ class _FakeSweepDriver:
             "attempted": not self.already_booted,
             "cleanup_succeeded": None,
         }
+        data: dict[str, Any] = {
+            "lifecycle_transition": "already_running" if self.already_booted else "started",
+            "prior_state": "running" if self.already_booted else "stopped",
+        }
+        if self.boot_udid is not None:
+            data["udid"] = self.boot_udid
         return DriverActionResult(
             ok=True,
             action="boot_device",
             node_id=self.node_id,
             backend=self.backend,
             device=name,
-            data={
-                "lifecycle_transition": "already_running" if self.already_booted else "started",
-                "prior_state": "running" if self.already_booted else "stopped",
-            },
+            data=data,
         )
 
     def terminate_app(
@@ -165,8 +171,15 @@ class _FakeSweepDriver:
             ok=True, action="terminate-app", node_id=self.node_id, backend=self.backend, device=name
         )
 
-    def stop_device(self, name: str) -> DriverActionResult:
+    def stop_device(
+        self,
+        name: str,
+        *,
+        by_uuid: bool | None = None,
+        allow_ambiguous_cli: bool = True,
+    ) -> DriverActionResult:
         self.calls.append(("stop", name))
+        self.stop_calls.append((name, by_uuid, allow_ambiguous_cli))
         return DriverActionResult(
             ok=self.stop_ok,
             action="stop_device",
@@ -2217,3 +2230,1423 @@ def test_audit_accessibility_tree_and_x86sim_support_4_element_list_frames(
     bad_driver_audit = audit_accessibility_tree([els[1], els[2]], viewport=(402.0, 874.0))
     assert bad_driver_audit.passed is False
     assert sum(1 for v in bad_driver_audit.violations if v.kind == "malformed_geometry") == 2
+
+
+def test_round67_sweep_cleanup_forwards_uuid_and_disables_ambiguous_cli(tmp_path: Path) -> None:
+    """CR R67 T19: Sweep cleanup passes the verified boot UUID with by_uuid=True and
+    allow_ambiguous_cli=False to stop_device, even when device_name equals the UUID."""
+    udid = "11111111-aaaa-4bbb-8ccc-111111111111"
+
+    class _UuidSweepDriver(_FakeSweepDriver):
+        def boot_device(self, name: str, *, preset: str | None = None) -> DriverActionResult:
+            res = super().boot_device(name, preset=preset)
+            assert self.last_boot_transition is not None
+            self.last_boot_transition["udid"] = udid
+            return DriverActionResult(
+                ok=res.ok,
+                action=res.action,
+                node_id=res.node_id,
+                backend=res.backend,
+                device=res.device,
+                data={**res.data, "udid": udid},
+            )
+
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    drv = _UuidSweepDriver(already_booted=False)
+    manifest = drv.probe_capabilities()
+    plan = SweepPlan(
+        name="uuid-cleanup",
+        bundle_id="com.ex.app",
+        devices=(udid,),
+        appearances=("light",),
+        baselines_dir=tmp_path / "baselines",
+        a11y_baselines_dir=tmp_path / "a11y-baselines",
+        update_baselines=True,
+        audit_accessibility=False,
+    )
+    out = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)})
+    assert out.ok is True
+    assert drv.stop_calls == [(udid, True, False)]
+
+
+@pytest.mark.parametrize(
+    "pin",
+    [
+        None,
+        BackendKind.PHYSICAL_IOS,
+        BackendKind.MAC_TART_VM,
+        BackendKind.ANDROID,
+        BackendKind.LINUX_X86SIM,
+    ],
+)
+def test_round68_strict_sweep_backend_pins_and_unverified_cleanup_skip(
+    tmp_path: Path, pin: BackendKind | None
+) -> None:
+    """CR R68 outside-diff & body c2f75fe4a0e8ed5d30bc21da: Strict backend pins (physical-ios,
+    mac-tart-vm, android) are required during sweep routing rather than falling back to a Linux
+    simulator, and cleanup skips name-only simulator stops when boot returned no verified UUID."""
+    from simbox.errors import FabricError
+    from simbox.fabric.models import DeviceSpec, SimboxProjectSpec
+
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    drv = _FakeSweepDriver()
+    manifest = drv.probe_capabilities()
+    spec = SimboxProjectSpec(
+        project_name="sweep-pin",
+        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro", backend=pin),),
+    )
+    plan = SweepPlan(
+        name="pin-route",
+        bundle_id="com.ex.app",
+        devices=("phone",),
+        appearances=("light",),
+        baselines_dir=tmp_path / "baselines",
+        a11y_baselines_dir=tmp_path / "a11y",
+        update_baselines=True,
+        audit_accessibility=False,
+    )
+    if pin in {BackendKind.PHYSICAL_IOS, BackendKind.MAC_TART_VM, BackendKind.ANDROID}:
+        with pytest.raises(FabricError, match="requires one of"):
+            run_visual_sweep(paths, plan, spec=spec, executors={manifest.node_id: (manifest, drv)})
+        assert not any(call[0] == "boot" for call in drv.calls)
+    else:
+        report = run_visual_sweep(
+            paths, plan, spec=spec, executors={manifest.node_id: (manifest, drv)}
+        )
+        assert report.ok is True
+        assert any(call[0] == "boot" for call in drv.calls)
+
+    # Unverified name-only cleanup on UUID-addressed simulator backend skips stop and warns
+    # end-to-end through run_visual_sweep, while verified UUID cleanup still stops exclusively.
+    if pin is None:
+        unverified_drv = _FakeSweepDriver(boot_udid=None)
+        unverified_manifest = unverified_drv.probe_capabilities()
+        unverified_plan = SweepPlan(
+            name="unverified-cleanup",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "baselines-unv",
+            a11y_baselines_dir=tmp_path / "a11y-unv",
+            update_baselines=True,
+            audit_accessibility=False,
+        )
+        unverified_report = run_visual_sweep(
+            paths,
+            unverified_plan,
+            spec=spec,
+            executors={unverified_manifest.node_id: (unverified_manifest, unverified_drv)},
+        )
+        assert unverified_report.ok is True
+        assert unverified_drv.stop_calls == []
+        assert any("verified simulator UUID" in w for w in unverified_report.cleanup_warnings)
+
+        verified_uuid = "11111111-aaaa-4bbb-8ccc-111111111111"
+        verified_drv = _FakeSweepDriver(boot_udid=verified_uuid)
+        verified_manifest = verified_drv.probe_capabilities()
+        verified_plan = SweepPlan(
+            name="verified-cleanup",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "baselines-ver",
+            a11y_baselines_dir=tmp_path / "a11y-ver",
+            update_baselines=True,
+            audit_accessibility=False,
+        )
+        verified_report = run_visual_sweep(
+            paths,
+            verified_plan,
+            spec=spec,
+            executors={verified_manifest.node_id: (verified_manifest, verified_drv)},
+        )
+        assert verified_report.ok is True
+        assert verified_drv.stop_calls == [(verified_uuid, True, False)]
+        assert verified_report.cleanup_warnings == ()
+
+
+@pytest.mark.parametrize("source", ["inventory", "folder", "created", "uninitialized", "rewritten"])
+@pytest.mark.parametrize("replacement", [True, False])
+def test_round69_tart_oci_preset_preserved_and_sweep_pins_ensured_target(
+    tmp_path: Path, source: str, replacement: bool
+) -> None:
+    """CR R69 PRRT_kwDOWLcHvc7EE_E8 & ensure-to-boot pinning:
+    - Tart OCI presets survive SweepCell and expand_sweep_matrix while non-Tart rejects them.
+    - _setup_device_group binds expected_uuid and expected_device_path from ensure_device so
+      concurrent name reassignment or sim.env rewrites refuse before start_device."""
+    from unittest.mock import Mock
+
+    from simbox.fabric.artifacts import ArtifactStore
+    from simbox.fabric.drivers import LinuxX86SimDriver
+    from simbox.fabric.models import DeviceSpec, NodeCapabilityManifest, SimboxProjectSpec
+    from simbox.fabric.sweep import SweepCell, _setup_device_group
+    from simbox.native.client import NativeSimulatorClient
+    from simbox.native.models import X86SimDevice
+
+    if source == "inventory" and not replacement:
+        oci_ref = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+        tart_spec = SimboxProjectSpec(
+            project_name="tart-oci",
+            devices=(
+                DeviceSpec(
+                    name="mac-vm",
+                    platform="macos",
+                    preset=oci_ref,
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        tart_plan = SweepPlan(
+            name="oci-sweep",
+            bundle_id="com.ex.app",
+            devices=("mac-vm",),
+            appearances=("light",),
+        )
+        cells = expand_sweep_matrix(tart_plan, spec=tart_spec)
+        assert len(cells) == 1
+        assert cells[0].preset == oci_ref
+        assert cells[0].preferred_backend is BackendKind.MAC_TART_VM
+        with pytest.raises(FabricError):
+            SweepCell(
+                cell_id="bad",
+                device="phone",
+                platform="ios",
+                preset=oci_ref,
+                preferred_backend=BackendKind.LINUX_X86SIM,
+            )
+
+    udid_a = "aaaaaaaa-1111-2222-3333-444444444444"
+    udid_b = "bbbbbbbb-1111-2222-3333-444444444444"
+    paths = SimboxPaths(home=tmp_path / "home")
+
+    def _dev(uid: str) -> X86SimDevice:
+        folder = tmp_path / f"device-a64-{uid[0]}"
+        folder.mkdir()
+        (folder / "data").mkdir()
+        (folder / "sim.env").write_text(f"SIMULATOR_UDID={uid}\n", encoding="utf-8")
+        return X86SimDevice(
+            id=uid if source == "inventory" else folder.name,
+            name="phone",
+            model="iPhone 18 Pro",
+            os_version="iOS 27.2",
+            installed=True,
+            state="Stopped",
+            home=False,
+            responsive=None,
+            hung=False,
+            memory_mb=0,
+            gpu_memory_mb=0,
+            cpu_pct=0,
+            processes=0,
+            uptime_ms=0,
+            path=str(folder),
+        )
+
+    dev_a, dev_b = _dev(udid_a), _dev(udid_b)
+    if source == "uninitialized":
+        (Path(dev_a.path) / "sim.env").unlink()
+    client = Mock(spec=NativeSimulatorClient)
+    client.create_device.return_value = {"name": "phone", "path": dev_a.path}
+
+    def _inv() -> list[X86SimDevice]:
+        if client.list_devices.call_count == 1:
+            return [] if source in {"created", "uninitialized"} else [dev_a]
+        if source == "rewritten" and replacement:
+            (Path(dev_a.path) / "sim.env").write_text(
+                f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+            )
+            return [dev_a]
+        return [dev_b if replacement else dev_a]
+
+    client.list_devices.side_effect = _inv
+    client.start_device.side_effect = FabricError("start boundary")
+    turbo = Mock(spec=["list_frozen_devices"])
+    turbo.list_frozen_devices.return_value = []
+    driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+    manifest = Mock(
+        spec=NodeCapabilityManifest,
+        backend=driver.backend,
+        node_id=driver.node_id,
+        provenance=driver.provenance,
+    )
+    err = _setup_device_group(
+        plan=SweepPlan(devices=("phone",), bundle_id="com.ex.app"),
+        manifest=manifest,
+        driver=driver,
+        first_cell=SweepCell("cell", "phone", "ios", "iphone-18-pro"),
+        resolved_artifact_id=None,
+        store=ArtifactStore(paths),
+        tmp_root=tmp_path,
+        booted_by_sweep={},
+    )
+    assert err
+    assert client.start_device.call_count == (0 if replacement else 1)
+    if not replacement:
+        kwargs = client.start_device.call_args.kwargs
+        assert kwargs["device_path"] == Path(dev_a.path)
+        assert kwargs.get("expected_uuid") == (None if source == "uninitialized" else udid_a)
+
+
+def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R70 4921609230, PRRT_kwDOWLcHvc7EGyJh, PRRT_kwDOWLcHvc7EGyJo, F1:
+    - sweep_plan_from_spec preserves Tart OCI presets on fallback cells while rejecting non-Tart.
+    - Conflicting ensure/boot/transition UUIDs block boot dispatch and cleanup stop.
+    - RemoteMeshDriver + execute_mesh_job propagate expected_uuid and expected_device_path."""
+    from dataclasses import replace
+
+    from simbox.deploy.mesh_worker import execute_mesh_job
+    from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
+    from simbox.fabric.models import DeviceSpec, SimboxProjectSpec, SweepAxisSpec
+    from simbox.fabric.sweep import expand_sweep_matrix, sweep_plan_from_spec
+
+    oci = "ghcr.io/cirruslabs/macos-sequoia-xcode:latest"
+    tart_spec = SimboxProjectSpec(
+        project_name="tart-proj",
+        devices=(
+            DeviceSpec(
+                name="mac-vm", platform="macos", preset=oci, backend=BackendKind.MAC_TART_VM
+            ),
+        ),
+        sweeps=(SweepAxisSpec(name="smoke"),),
+    )
+    plan_from_spec = sweep_plan_from_spec(tart_spec, bundle_id="com.ex.app")
+    assert plan_from_spec.preset == oci
+    assert plan_from_spec.preset_backend is BackendKind.MAC_TART_VM
+    cells = expand_sweep_matrix(
+        replace(plan_from_spec, devices=("other-vm",)),
+        spec=tart_spec,
+    )
+    assert cells[0].preset == oci
+    assert cells[0].preferred_backend is BackendKind.MAC_TART_VM
+
+    with pytest.raises(FabricError, match="Invalid preset"):
+        SweepPlan(
+            preset=oci, bundle_id="com.ex.app", preferred_backends=(BackendKind.LINUX_X86SIM,)
+        )
+    # CR R71 PRRT_kwDOWLcHvc7EHzpX: Tart-only preferred_backends without preset_backend carries
+    # MAC_TART_VM into undeclared OCI cells.
+    tart_only_plan = SweepPlan(
+        preset=oci,
+        bundle_id="com.ex.app",
+        devices=("undeclared-vm",),
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+    )
+    tart_only_cells = expand_sweep_matrix(tart_only_plan)
+    assert tart_only_cells[0].preset == oci
+    assert tart_only_cells[0].preferred_backend is BackendKind.MAC_TART_VM
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "box")
+
+    # Conflicting ensure UUIDs abort before boot_device.
+    drv_ens = _FakeSweepDriver(boot_udid=udid_a)
+    orig_ens = drv_ens.ensure_device
+    drv_ens.ensure_device = lambda spec: replace(  # type: ignore[method-assign]
+        orig_ens(spec), data={"created": False, "udid": udid_a, "device_uuid": udid_b}
+    )
+    boot_calls: list[str] = []
+    orig_boot = drv_ens.boot_device
+
+    def _track_boot(name: str, **_kw: Any) -> DriverActionResult:
+        boot_calls.append(name)
+        return orig_boot(name)
+
+    drv_ens.boot_device = _track_boot  # type: ignore[method-assign]
+    res_ens = run_visual_sweep(
+        paths,
+        SweepPlan(
+            name="ens-conflict",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "b1",
+            a11y_baselines_dir=tmp_path / "a1",
+            update_baselines=True,
+            audit_accessibility=False,
+        ),
+        executors={drv_ens.node_id: (drv_ens.probe_capabilities(), drv_ens)},
+    )
+    assert not res_ens.ok
+    assert ("ensure", "phone") in drv_ens.calls
+    assert any("conflicting" in (c.detail or "").lower() for c in res_ens.cells)
+    assert boot_calls == []
+    assert drv_ens.stop_calls == []
+
+    # Conflicting boot/transition UUIDs fail sweep setup (PRRT_kwDOWLcHvc7EHzph) and veto stop.
+    drv_boot = _FakeSweepDriver(boot_udid=udid_a)
+    orig_boot2 = drv_boot.boot_device
+    drv_boot.boot_device = lambda name, **_kw: replace(  # type: ignore[method-assign]
+        orig_boot2(name),
+        data={
+            "did_transition": True,
+            "boot_op_id": "op-1",
+            "udid": udid_a,
+            "boot_transition": {"op_id": "op-1", "did_transition": True, "device_uuid": udid_b},
+        },
+    )
+    res_boot = run_visual_sweep(
+        paths,
+        SweepPlan(
+            name="boot-conflict",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "b2",
+            a11y_baselines_dir=tmp_path / "a2",
+            update_baselines=True,
+            audit_accessibility=False,
+        ),
+        executors={drv_boot.node_id: (drv_boot.probe_capabilities(), drv_boot)},
+    )
+    assert not res_boot.ok
+    assert ("boot", "phone") in drv_boot.calls
+    assert any("uncertain or conflicting identity" in (c.detail or "") for c in res_boot.cells)
+    assert drv_boot.stop_calls == []
+
+    # RemoteMeshDriver + execute_mesh_job propagate expected_uuid, expected_device_path, and safe
+    # stop options; reject sender-side '~' and relative paths without expanding home.
+    seen_pins: list[tuple[str | None, str | None]] = []
+
+    class _PinLocalDriver(_FakeSweepDriver):
+        def boot_device(
+            self,
+            name: str,
+            *,
+            preset: str | None = None,
+            dry_run: bool = False,
+            expected_uuid: str | None = None,
+            expected_device_path: str | None = None,
+        ) -> DriverActionResult:
+            del dry_run
+            seen_pins.append((expected_uuid, expected_device_path))
+            return super().boot_device(name, preset=preset)
+
+        def stop_device(
+            self,
+            name: str,
+            *,
+            dry_run: bool = False,
+            by_uuid: bool | None = None,
+            allow_ambiguous_cli: bool = True,
+        ) -> DriverActionResult:
+            del dry_run
+            return super().stop_device(
+                name, by_uuid=by_uuid, allow_ambiguous_cli=allow_ambiguous_cli
+            )
+
+    local_drv = _PinLocalDriver(boot_udid=udid_a)
+    folder = tmp_path / "device-a64-mesh"
+    folder.mkdir()
+
+    mesh_client = RemoteMeshClient("http://127.0.0.1:9999", "tok-r70")
+    mesh_work = tmp_path / "mesh-work"
+    mesh_work.mkdir()
+    monkeypatch.setattr(
+        mesh_client,
+        "submit_job",
+        lambda req: execute_mesh_job(
+            local_drv, req, work_dir=mesh_work, node_id="remote-linux", paths=paths
+        ),
+    )
+    remote = RemoteMeshDriver(
+        mesh_client,
+        node_id="remote-linux",
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        enrollment_id="0123456789abcdef0123456789abcdef",
+    )
+    with pytest.raises(FabricError, match="without '~' expansion"):
+        remote.boot_device("phone", expected_device_path="~/device-a64-phone")
+    with pytest.raises(FabricError, match="without '~' expansion"):
+        remote.boot_device("phone", expected_device_path="relative/device-a64-phone")
+    remote_res = remote.boot_device("phone", expected_uuid=udid_a, expected_device_path=str(folder))
+    assert remote_res.ok is True
+    assert seen_pins == [(udid_a, str(folder))]
+    stop_res = remote.stop_device(udid_a, by_uuid=True, allow_ambiguous_cli=False)
+    assert stop_res.ok is True
+    assert local_drv.stop_calls == [(udid_a, True, False)]
+
+    # Worker driver that cannot enforce allow_ambiguous_cli=False must refuse without stopping.
+    class _LegacyStopWorkerDriver(_PinLocalDriver):
+        def stop_device(self, name: str, *, dry_run: bool = False) -> DriverActionResult:  # type: ignore[override]
+            del dry_run
+            self.stop_calls.append((name, None, True))
+            return DriverActionResult(
+                ok=True, action="stop-device", node_id=self.node_id, backend=self.backend
+            )
+
+    legacy_worker = _LegacyStopWorkerDriver(boot_udid=udid_a)
+    monkeypatch.setattr(
+        mesh_client,
+        "submit_job",
+        lambda req: execute_mesh_job(
+            legacy_worker, req, work_dir=mesh_work, node_id="remote-linux", paths=paths
+        ),
+    )
+    refused_stop = remote.stop_device(udid_a, by_uuid=True, allow_ambiguous_cli=False)
+    assert refused_stop.ok is False
+    assert legacy_worker.stop_calls == []
+
+
+def test_round72_mesh_path_no_trim_tart_source_routing_and_rollback_veto_conflict(
+    tmp_path: Path,
+) -> None:
+    """CR R72 PRRT_kwDOWLcHvc7EIoF6, PRRT_kwDOWLcHvc7EIoGS, PRRT_kwDOWLcHvc7EIoGZ:
+    - validate_mesh_device_path rejects surrounding whitespace/control chars before any trimming.
+    - run_visual_sweep passes source_preset for Tart cells so major-runtime Tart nodes match
+      minor-runtime cells carrying an OCI source.
+    - reconcile_boot_cleanup / sweep setup fail on UUID conflict even when
+      rollback_unauthorized=True, while consistent boots proceed without scheduling a stop."""
+    from simbox.fabric.mesh_protocol import validate_mesh_device_path
+    from simbox.fabric.protocol import DriverRegistry, reconcile_boot_cleanup
+
+    # 1. No silent trimming of worker path pins
+    for bad in (
+        "/worker/device-a64-phone\n",
+        "/worker/device-a64-phone ",
+        " /worker/device-a64-phone",
+        "\t/worker/device-a64-phone",
+        "/" + ("a" * 4096),
+    ):
+        with pytest.raises(FabricError):
+            validate_mesh_device_path(bad)
+    assert validate_mesh_device_path("/worker/device-a64-phone") == "/worker/device-a64-phone"
+
+    # 2. Tart sweep routing passes source_preset to RouteRequirements
+    oci_source = "registry.example/team/macos-26.2-base:stable"
+    tart_manifest = NodeCapabilityManifest(
+        node_id="mac-tart-1",
+        backend=BackendKind.MAC_TART_VM,
+        provenance=HardwareProvenance.APPLE_HARDWARE,
+        status=NodeStatus.READY,
+        host_os="darwin",
+        host_arch="arm64",
+        cpu_cores=8,
+        memory_gb=16.0,
+        supported_platforms=("macos",),
+        supported_runtimes=("macos-26",),
+        supported_steps=(StepKind.SWEEP,),
+        labels=("local",),
+    )
+
+    class _DryTartDriver(_FakeSweepDriver):
+        backend = BackendKind.MAC_TART_VM
+        provenance = HardwareProvenance.APPLE_HARDWARE
+
+        def __init__(self) -> None:
+            super().__init__(node_id="mac-tart-1", supported_runtimes=("macos-26",))
+
+        def probe_capabilities(self, **_kw: Any) -> NodeCapabilityManifest:
+            return tart_manifest
+
+    reg_tart = DriverRegistry()
+    reg_tart.register(_DryTartDriver())
+    tart_plan = SweepPlan(
+        devices=("mac-vm",),
+        postures=("default",),
+        appearances=("light",),
+        platform="macos",
+        runtime="macos-26.2",
+        preset=oci_source,
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+        dry_run=True,
+    )
+    tart_report = run_visual_sweep(
+        SimboxPaths(home=tmp_path / "tart-sweep"),
+        tart_plan,
+        registry=reg_tart,
+    )
+    assert tart_report.ok is True
+    assert len(tart_report.cells) == 1
+    assert tart_report.cells[0].node_id == "mac-tart-1"
+    assert tart_report.cells[0].backend is BackendKind.MAC_TART_VM
+
+    # 3. Conflicting UUIDs with rollback_unauthorized=True must still report boot_uncertain=True
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    class _VetoDriver:
+        backend = BackendKind.LINUX_X86SIM
+        node_id = "n-veto"
+
+        def __init__(self, transition_udid: str) -> None:
+            self._tr_udid = transition_udid
+
+        def get_boot_transition(self, op_id: str) -> dict[str, Any]:
+            return {"op_id": op_id, "udid": self._tr_udid, "did_transition": True}
+
+    boot_ok_veto = DriverActionResult(
+        ok=True,
+        backend=BackendKind.LINUX_X86SIM,
+        node_id="n-veto",
+        action="boot-device",
+        device="phone",
+        data={"boot_op_id": "op-1", "udid": udid_a, "rollback_unauthorized": True},
+    )
+    started_c, _, uncertain_c, _, uuid_c = reconcile_boot_cleanup(
+        _VetoDriver(udid_b),  # type: ignore[arg-type]
+        boot_res=boot_ok_veto,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    assert started_c is False
+    assert uncertain_c is True
+    assert uuid_c is None
+
+    started_ok, _, uncertain_ok, _, _ = reconcile_boot_cleanup(
+        _VetoDriver(udid_a),  # type: ignore[arg-type]
+        boot_res=boot_ok_veto,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    assert started_ok is False
+    assert uncertain_ok is False
+
+
+def test_round73_embedded_boot_uuid_conflict_and_generic_macos_tart_routing(
+    tmp_path: Path,
+) -> None:
+    """CR R73 PRRT_kwDOWLcHvc7EJVmm & PRRT_kwDOWLcHvc7EJVmp:
+    1. Embedded boot_transition UUID without transition flags still participates in cleanup
+       conflict detection when ownership comes from get_boot_transition lookup.
+    2. Generic runtime='macos' routes to a Tart node advertising 'macos' even when the OCI
+       preset carries no version token, while version-specific requests still require
+       source-version evidence."""
+    from simbox.fabric.protocol import (
+        DriverRegistry,
+        extract_verified_boot_uuid,
+        reconcile_boot_cleanup,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    class _LookupDriver:
+        backend = BackendKind.LINUX_X86SIM
+        node_id = "n-lookup"
+
+        def get_boot_transition(self, op_id: str) -> dict[str, Any]:
+            return {"op_id": op_id, "udid": udid_a, "did_transition": True}
+
+    drv = _LookupDriver()
+    # Result reports UUID A + embedded flagless transition with UUID B; lookup reports A + True.
+    res_conflict = DriverActionResult(
+        ok=True,
+        backend=BackendKind.LINUX_X86SIM,
+        node_id="n-lookup",
+        action="boot-device",
+        device="phone",
+        data={
+            "boot_op_id": "op-r73",
+            "udid": udid_a,
+            "boot_transition": {"op_id": "op-r73", "udid": udid_b},
+        },
+    )
+    s_c, _, u_c, _, uid_c = reconcile_boot_cleanup(
+        drv,  # type: ignore[arg-type]
+        boot_res=res_conflict,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    assert s_c is False
+    assert u_c is True
+    assert uid_c is None
+    assert extract_verified_boot_uuid(drv, boot_res=res_conflict) is None  # type: ignore[arg-type]
+
+    # Exception carrying flagless embedded transition with UUID B while lookup reports A + True.
+    exc_conflict = RuntimeError("interrupted")
+    exc_conflict.boot_op_id = "op-r73"  # type: ignore[attr-defined]
+    exc_conflict.boot_transition = {"op_id": "op-r73", "udid": udid_b}  # type: ignore[attr-defined]
+    s_ec, _, u_ec, _, uid_ec = reconcile_boot_cleanup(
+        drv,  # type: ignore[arg-type]
+        boot_res=None,
+        boot_exc=exc_conflict,
+        created_by_ensure=False,
+    )
+    assert s_ec is False
+    assert u_ec is True
+    assert uid_ec is None
+
+    # Positive control: all records agree on A -> lookup establishes ownership with A.
+    res_agree = DriverActionResult(
+        ok=True,
+        backend=BackendKind.LINUX_X86SIM,
+        node_id="n-lookup",
+        action="boot-device",
+        device="phone",
+        data={
+            "boot_op_id": "op-r73",
+            "udid": udid_a,
+            "boot_transition": {"op_id": "op-r73", "udid": udid_a},
+        },
+    )
+    s_ok, _, u_ok, _, uid_ok = reconcile_boot_cleanup(
+        drv,  # type: ignore[arg-type]
+        boot_res=res_agree,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    assert s_ok is True
+    assert u_ok is False
+    assert uid_ok == udid_a
+    assert extract_verified_boot_uuid(drv, boot_res=res_agree) == udid_a  # type: ignore[arg-type]
+
+    # 2. Generic macOS runtime routing with unversioned OCI preset on Tart node.
+    generic_manifest = NodeCapabilityManifest(
+        node_id="mac-tart-generic",
+        backend=BackendKind.MAC_TART_VM,
+        provenance=HardwareProvenance.APPLE_HARDWARE,
+        status=NodeStatus.READY,
+        host_os="darwin",
+        host_arch="arm64",
+        cpu_cores=8,
+        memory_gb=16.0,
+        supported_platforms=("macos",),
+        supported_runtimes=("macos",),
+        supported_steps=(StepKind.SWEEP,),
+        labels=("local",),
+    )
+
+    class _GenericTartDriver(_FakeSweepDriver):
+        backend = BackendKind.MAC_TART_VM
+        provenance = HardwareProvenance.APPLE_HARDWARE
+
+        def __init__(self) -> None:
+            super().__init__(node_id="mac-tart-generic", supported_runtimes=("macos",))
+
+        def probe_capabilities(self, **_kw: Any) -> NodeCapabilityManifest:
+            return generic_manifest
+
+    reg = DriverRegistry()
+    reg.register(_GenericTartDriver())
+    generic_plan = SweepPlan(
+        devices=("mac-vm",),
+        postures=("default",),
+        appearances=("light",),
+        platform="macos",
+        runtime="macos",
+        preset="ghcr.io/acme/custom:latest",
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+        dry_run=True,
+    )
+    rep_generic = run_visual_sweep(
+        SimboxPaths(home=tmp_path / "generic-macos"),
+        generic_plan,
+        registry=reg,
+    )
+    assert rep_generic.ok is True
+    assert len(rep_generic.cells) == 1
+    assert rep_generic.cells[0].node_id == "mac-tart-generic"
+    assert rep_generic.cells[0].backend is BackendKind.MAC_TART_VM
+
+    # Version-specific request with unversioned OCI preset still fails routing.
+    versioned_plan = SweepPlan(
+        devices=("mac-vm",),
+        postures=("default",),
+        appearances=("light",),
+        platform="macos",
+        runtime="macos-26.2",
+        preset="ghcr.io/acme/custom:latest",
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+        dry_run=True,
+    )
+    rep_versioned = run_visual_sweep(
+        SimboxPaths(home=tmp_path / "versioned-macos"),
+        versioned_plan,
+        registry=reg,
+    )
+    assert rep_versioned.ok is False
+
+
+def test_round74_flagless_exception_veto_and_sweep_plan_positional_args() -> None:
+    """CR R74 PRRT_kwDOWLcHvc7EJ384 & PRRT_kwDOWLcHvc7EJ39G:
+    1. Flagless embedded exception boot_transition vetoes (rollback_unauthorized,
+       published_live, preserve_saved_state, cleanup_succeeded) are honored even when
+       ownership comes from get_boot_transition lookup and both agree on UDID A.
+    2. SweepPlan preserves positional argument binding for required_labels while keeping
+       preset_backend keyword-only."""
+    from simbox.fabric.protocol import reconcile_boot_cleanup
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+
+    class _LookupDriver:
+        backend = BackendKind.LINUX_X86SIM
+        node_id = "n-lookup"
+
+        def get_boot_transition(self, op_id: str) -> dict[str, Any]:
+            return {"op_id": op_id, "udid": udid_a, "did_transition": True}
+
+    drv = _LookupDriver()
+    for veto_key in (
+        "rollback_unauthorized",
+        "published_live",
+        "preserve_saved_state",
+        "cleanup_succeeded",
+    ):
+        exc = RuntimeError("interrupted")
+        exc.boot_op_id = "op-r74"  # type: ignore[attr-defined]
+        exc.boot_transition = {"op_id": "op-r74", "udid": udid_a, veto_key: True}  # type: ignore[attr-defined]
+        started, _, uncertain, _, uid = reconcile_boot_cleanup(
+            drv,  # type: ignore[arg-type]
+            boot_res=None,
+            boot_exc=exc,
+            created_by_ensure=False,
+        )
+        assert started is False, f"expected veto for {veto_key}"
+        assert uncertain is False
+        assert uid is None
+
+    # Positive control without any veto preserves lookup-based ownership with UDID A.
+    exc_ok = RuntimeError("interrupted")
+    exc_ok.boot_op_id = "op-r74"  # type: ignore[attr-defined]
+    exc_ok.boot_transition = {"op_id": "op-r74", "udid": udid_a}  # type: ignore[attr-defined]
+    s_ok, _, u_ok, _, uid_ok = reconcile_boot_cleanup(
+        drv,  # type: ignore[arg-type]
+        boot_res=None,
+        boot_exc=exc_ok,
+        created_by_ensure=False,
+    )
+    assert s_ok is True
+    assert u_ok is False
+    assert uid_ok == udid_a
+
+    # 2. SweepPlan positional compatibility: required_labels sits directly after preferred_backends.
+    plan_pos = SweepPlan(
+        "pos-sweep",  # name
+        None,  # bundle_id
+        None,  # app_path
+        None,  # artifact_id
+        ("iphone-1",),  # devices
+        "ios",  # platform
+        "iphone-18-pro",  # preset
+        None,  # runtime
+        None,  # runtime_override
+        ("default",),  # postures
+        ("light",),  # appearances
+        ("L",),  # dynamic_types
+        ("en_US",),  # locales
+        None,  # requested_axes
+        (),  # launch_args
+        None,  # baselines_dir
+        None,  # diff_out_dir
+        False,  # update_baselines
+        0.005,  # max_diff_ratio
+        2,  # channel_tolerance
+        None,  # launch_budget_ms
+        None,  # memory_budget_mb
+        False,  # audit_accessibility
+        None,  # a11y_baselines_dir
+        44.0,  # min_touch_target_pt
+        False,  # strict_axes
+        False,  # allow_degraded_baselines
+        0.0,  # settle_seconds
+        False,  # keep_running
+        True,  # dry_run
+        None,  # target_node_id
+        (),  # preferred_backends
+        ("local",),  # required_labels
+    )
+    assert plan_pos.required_labels == ("local",)
+    assert plan_pos.preset_backend is None
+
+    plan_kw = SweepPlan(
+        devices=("mac-vm",),
+        platform="macos",
+        preset="ghcr.io/acme/macos-26:latest",
+        preset_backend=BackendKind.MAC_TART_VM,
+    )
+    assert plan_kw.preset_backend is BackendKind.MAC_TART_VM
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("name", ["phone", "11111111-aaaa-4bbb-8ccc-111111111111"])
+def test_sweep_retains_unverified_device_and_reports_cleanup(
+    tmp_path: Path, name: str, interrupted: bool
+) -> None:
+    class NameOnlyDriver(_FakeSweepDriver):
+        def boot_device(self, name: str, *, preset: str | None = None) -> DriverActionResult:
+            result = super().boot_device(name, preset=preset)
+            if interrupted:
+                raise KeyboardInterrupt()
+            return result
+
+    drv = NameOnlyDriver(boot_udid=None)
+    paths = SimboxPaths(home=tmp_path / "box")
+    plan = SweepPlan(
+        name="name-only",
+        bundle_id="com.ex.app",
+        devices=(name,),
+        appearances=("light",),
+        baselines_dir=tmp_path / "baselines",
+        update_baselines=True,
+        audit_accessibility=False,
+    )
+    nodes = {drv.node_id: (drv.probe_capabilities(), drv)}
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt) as exc:
+            run_visual_sweep(paths, plan, executors=nodes)
+        warnings = exc.value.__notes__
+    else:
+        report = run_visual_sweep(paths, plan, executors=nodes)
+        assert report.ok
+        warnings = list(report.cleanup_warnings)
+    assert any(name in warning and "verified simulator UUID" in warning for warning in warnings)
+    assert not drv.stop_calls
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [BackendKind.PHYSICAL_IOS, BackendKind.MAC_TART_VM, BackendKind.ANDROID],
+)
+def test_sweep_cannot_substitute_simulator_for_strict_device_pin(
+    tmp_path: Path, backend: BackendKind
+) -> None:
+    from dataclasses import replace
+
+    from simbox.fabric.models import SimboxProjectSpec
+
+    paths = SimboxPaths(home=tmp_path / "box")
+    driver = _FakeSweepDriver()
+    nodes = {driver.node_id: (driver.probe_capabilities(), driver)}
+    spec = SimboxProjectSpec(
+        project_name="strict",
+        devices=(DeviceSpec("phone", "ios", "iPhone", backend=backend),),
+    )
+    plan = SweepPlan(
+        name="pinned",
+        bundle_id="com.ex.app",
+        devices=("phone",),
+        appearances=("light",),
+        preferred_backends=(BackendKind.LINUX_X86SIM,),
+        dry_run=True,
+    )
+    report = run_visual_sweep(paths, plan, spec=spec, executors=nodes)
+    assert not report.ok and report.failed_cells == 1
+    assert backend.value in report.cells[0].detail
+    with pytest.raises(FabricError, match=backend.value):
+        run_visual_sweep(paths, replace(plan, dry_run=False), spec=spec, executors=nodes)
+    assert not driver.calls
+    assert run_visual_sweep(paths, plan, executors=nodes).ok
+
+
+def test_tart_clone_source_survives_plan_and_cell_validation() -> None:
+    spec = parse_project_spec_toml("""
+schema_version = 1
+[project]
+name = "tart"
+[devices.vm]
+platform = "macos"
+backend = "mac-tart-vm"
+preset = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+[sweeps.desktop]
+devices = ["vm"]
+""")
+    plan = sweep_plan_from_spec(spec, "desktop", bundle_id="com.example.demo", dry_run=True)
+    cells = expand_sweep_matrix(plan, spec=spec)
+    assert cells
+    for cell in cells:
+        assert cell.preset == plan.preset == spec.devices[0].preset
+        assert cell.preferred_backend is BackendKind.MAC_TART_VM
+    assert all(cell.preset == plan.preset for cell in expand_sweep_matrix(plan))
+
+
+@pytest.mark.parametrize("via", ["sweep", "verify"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ok",
+        "ensure_a_boot_b",
+        "inline_foreign",
+        "inline_same",
+        "path_blank",
+        "path_space",
+        "path_newline",
+        "path_ok",
+    ],
+)
+def test_round89_sweep_and_verify_ensure_mismatch_bad_path_and_inline_op_conflict(
+    tmp_path: Path, via: str, mode: str
+) -> None:
+    """Independent review findings #1-#3 on sweep & verify:
+    1. ensure=A followed by ok boot=B + transition=B fails cleanly with ZERO stop calls.
+    2. Malformed/whitespace explicit ensure device_path fails before boot instead of stripping
+       or dropping the pin, while a valid absolute worker path succeeds.
+    3. Direct inline did_transition with boot_op_id != op_id fails cleanly with ZERO stop calls,
+       while matching inline boot_op_id == op_id succeeds and cleans up."""
+    from dataclasses import replace as dc_replace
+
+    from simbox.fabric import verify as verify_mod
+    from simbox.fabric.artifacts import ArtifactStore
+    from simbox.fabric.mesh_protocol import validate_mesh_device_path
+    from simbox.fabric.protocol import reconcile_boot_cleanup
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / f"{via}-{mode}")
+    drv = _FakeSweepDriver(boot_udid=udid_a)
+    manifest = drv.probe_capabilities()
+    orig_ensure = drv.ensure_device
+
+    def _ensure(spec: Any) -> DriverActionResult:
+        data: dict[str, Any] = {"created": False, "udid": udid_a}
+        if mode.startswith("path_"):
+            data = {
+                "created": False,
+                "device_path": {
+                    "path_ok": "/worker/device-a64-alpha",
+                    "path_blank": "  ",
+                    "path_space": "/worker/device-a64-alpha ",
+                    "path_newline": "/worker/device-a64-alpha\n",
+                }[mode],
+            }
+        return dc_replace(orig_ensure(spec), data=data)
+
+    boot_pins: list[tuple[str | None, str | None]] = []
+
+    def _boot(
+        name: str,
+        *,
+        preset: str | None = None,
+        dry_run: bool = False,
+        expected_uuid: str | None = None,
+        expected_device_path: str | None = None,
+    ) -> DriverActionResult:
+        del preset, dry_run
+        if expected_device_path is not None:
+            validate_mesh_device_path(expected_device_path)
+        boot_pins.append((expected_uuid, expected_device_path))
+        uid = udid_b if mode == "ensure_a_boot_b" else udid_a
+        data: dict[str, Any] = {
+            "udid": uid,
+            "boot_op_id": "one",
+            "did_transition": True,
+            "prior_state": "stopped",
+            "lifecycle_transition": "started",
+        }
+        if mode.startswith("inline_"):
+            data["op_id"] = "two" if mode == "inline_foreign" else "one"
+        else:
+            data["boot_transition"] = {"udid": uid, "op_id": "one", "did_transition": True}
+        return DriverActionResult(
+            ok=True,
+            action="boot-device",
+            backend=BackendKind.LINUX_X86SIM,
+            node_id=manifest.node_id,
+            device=name,
+            data=data,
+        )
+
+    drv.ensure_device = _ensure  # type: ignore[method-assign]
+    drv.boot_device = _boot  # type: ignore[method-assign]
+
+    if via == "sweep":
+        plan = SweepPlan(
+            name="r89-check",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "base",
+            a11y_baselines_dir=tmp_path / "a11y",
+            update_baselines=True,
+            audit_accessibility=False,
+        )
+        res: Any = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)})
+    else:
+        res = verify_mod._run_verify_on_node(
+            drv,
+            manifest,
+            plan=verify_mod.VerifyPlan("phone", "com.ex.app"),
+            store=ArtifactStore(paths),
+            resolved_artifact_id=None,
+            run_id="r89-check",
+        )
+
+    if mode in ("ok", "inline_same", "path_ok"):
+        assert res.ok is True
+        expected_pins = (
+            [(None, "/worker/device-a64-alpha")] if mode == "path_ok" else [(udid_a, None)]
+        )
+        assert boot_pins == expected_pins
+        assert drv.stop_calls == [(udid_a, True, False)]
+    elif mode.startswith("path_"):
+        assert res.ok is False
+        assert boot_pins == []
+        assert drv.stop_calls == []
+    else:
+        assert res.ok is False
+        assert boot_pins == [(udid_a, None)]
+        assert drv.stop_calls == []
+
+    # Exception-path expected_uuid conflict in reconcile_boot_cleanup also fails closed.
+    if via == "sweep" and mode == "ensure_a_boot_b":
+        exc = RuntimeError("boot interrupted")
+        object.__setattr__(
+            exc,
+            "boot_transition",
+            {"udid": udid_b, "op_id": "one", "did_transition": True},
+        )
+        should_stop, _, boot_uncertain, _, target = reconcile_boot_cleanup(
+            drv,
+            boot_res=None,
+            boot_exc=exc,
+            created_by_ensure=False,
+            expected_uuid=udid_a,
+        )
+        assert should_stop is False
+        assert boot_uncertain is True
+        assert target is None
+
+
+@pytest.mark.parametrize("via", ["sweep", "verify"])
+@pytest.mark.parametrize("inline_op_id", ["two", "one"])
+def test_round90_inline_op_id_conflict_beats_matching_embedded_transition(
+    tmp_path: Path, via: str, inline_op_id: str
+) -> None:
+    """CR R90 PRRT_kwDOWLcHvc7EPNzE: An inline transition with conflicting op_id is rejected
+    before embedded/lookup evidence is selected, suppressing workload calls and cleanup stops."""
+    from simbox.fabric import verify as verify_mod
+    from simbox.fabric.artifacts import ArtifactStore
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    paths = SimboxPaths(home=tmp_path / "box")
+    drv = _FakeSweepDriver()
+    manifest = drv.probe_capabilities()
+    workload_calls: list[str] = []
+
+    def _ensure(spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
+        del dry_run
+        return DriverActionResult(
+            ok=True,
+            action="ensure-device",
+            backend=BackendKind.LINUX_X86SIM,
+            node_id=manifest.node_id,
+            device=spec.name,
+            data={"udid": udid_a},
+        )
+
+    def _boot(
+        name: str,
+        *,
+        preset: str | None = None,
+        dry_run: bool = False,
+        expected_uuid: str | None = None,
+    ) -> DriverActionResult:
+        del preset, dry_run, expected_uuid
+        return DriverActionResult(
+            ok=True,
+            action="boot-device",
+            backend=BackendKind.LINUX_X86SIM,
+            node_id=manifest.node_id,
+            device=name,
+            data={
+                "udid": udid_a,
+                "boot_op_id": "one",
+                "op_id": inline_op_id,
+                "did_transition": True,
+                "boot_transition": {"op_id": "one", "udid": udid_a, "did_transition": True},
+            },
+        )
+
+    orig_launch = drv.launch_app
+
+    def _launch(
+        device_name: str, bundle_id: str, *, args: tuple[str, ...] = (), timeout: float = 60.0
+    ) -> DriverActionResult:
+        workload_calls.append(device_name)
+        return orig_launch(device_name, bundle_id, args=args, timeout=timeout)
+
+    drv.ensure_device = _ensure  # type: ignore[method-assign]
+    drv.boot_device = _boot  # type: ignore[method-assign]
+    drv.launch_app = _launch  # type: ignore[method-assign]
+
+    if via == "sweep":
+        plan = SweepPlan(
+            name="r90-inline-op",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "base",
+            a11y_baselines_dir=tmp_path / "a11y",
+            update_baselines=True,
+            audit_accessibility=False,
+        )
+        res: Any = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)})
+    else:
+        res = verify_mod._run_verify_on_node(
+            drv,
+            manifest,
+            plan=verify_mod.VerifyPlan("phone", "com.ex.app"),
+            store=ArtifactStore(paths),
+            resolved_artifact_id=None,
+            run_id="r90-inline-op",
+        )
+
+    if inline_op_id == "two":
+        assert res.ok is False
+        assert workload_calls == []
+        assert drv.stop_calls == []
+    else:
+        assert res.ok is True
+        assert workload_calls == ["phone"]
+        assert drv.stop_calls == [(udid_a, True, False)]
+
+
+def test_round90_advisory_tart_preference_preserves_x86sim_for_non_oci_presets(
+    tmp_path: Path,
+) -> None:
+    """CR R90 PRRT_kwDOWLcHvc7EPNzQ: preferred_backends=(MAC_TART_VM,) remains advisory for
+    undeclared cells with non-OCI presets while still inferring MAC_TART_VM for OCI presets."""
+    paths = SimboxPaths(home=tmp_path / "box")
+    drv = _FakeSweepDriver()
+    manifest = drv.probe_capabilities()
+    ios_plan = SweepPlan(
+        name="r90-advisory-tart",
+        bundle_id="com.ex.app",
+        devices=("phone",),
+        platform="ios",
+        preset="iphone-18-pro",
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+        dry_run=True,
+    )
+    cells = expand_sweep_matrix(ios_plan)
+    assert cells[0].preferred_backend is None
+    report = run_visual_sweep(paths, ios_plan, executors={manifest.node_id: (manifest, drv)})
+    assert report.ok is True
+    assert report.cells[0].backend is BackendKind.LINUX_X86SIM
+
+    oci_plan = SweepPlan(
+        name="r90-oci-tart",
+        bundle_id="com.ex.app",
+        devices=("ci-mac",),
+        platform="macos",
+        preset="registry.example/team/macos-26.2-base:stable",
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+        dry_run=True,
+    )
+    assert expand_sweep_matrix(oci_plan)[0].preferred_backend is BackendKind.MAC_TART_VM
+
+
+@pytest.mark.parametrize("via", ["sweep", "verify"])
+@pytest.mark.parametrize("already_running", [False, True])
+def test_round90_mac_native_workload_uses_verified_uuid_across_name_swap(
+    tmp_path: Path, via: str, already_running: bool
+) -> None:
+    """CR R90 Outside #1 (4455696af259b8bad1070dbb): Sweep and verify address MAC_NATIVE
+    workload operations (install, configure_ui, terminate, launch, screenshot, a11y) by verified
+    UUID after boot even if the logical name is reassigned to another simulator, while keeping
+    logical names in reports/baselines and deciding cleanup separately."""
+    from simbox.fabric import verify as verify_mod
+    from simbox.fabric.artifacts import ArtifactStore
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "box")
+    app_bundle = tmp_path / "Demo.app"
+    app_bundle.mkdir()
+    (app_bundle / "Info.plist").write_text("plist", encoding="utf-8")
+
+    class _MacNameSwapDriver(_FakeSweepDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.node_id = "local-mac-native"
+            self.backend = BackendKind.MAC_NATIVE
+            self.provenance = HardwareProvenance.APPLE_HARDWARE
+            self.name_table = {"phone": udid_a}
+            self.workload_targets: list[tuple[str, str]] = []
+            self.transition_reads: list[str] = []
+
+        def probe_capabilities(self) -> NodeCapabilityManifest:
+            return NodeCapabilityManifest(
+                node_id="local-mac-native",
+                backend=BackendKind.MAC_NATIVE,
+                provenance=HardwareProvenance.APPLE_HARDWARE,
+                host_os="darwin",
+                host_arch="arm64",
+                status=NodeStatus.READY,
+                cpu_cores=8,
+                memory_gb=16.0,
+                supported_platforms=("ios",),
+                supported_runtimes=("ios-27", "ios-27.2"),
+                supported_steps=(StepKind.BOOT, StepKind.SWEEP, StepKind.VERIFY),
+                labels=("local", "apple-silicon"),
+                probed_at="2026-12-15T00:00:00Z",
+            )
+
+        def _resolve_target(self, target: str) -> str:
+            return self.name_table.get(target, target)
+
+        def get_boot_transition(self, op_id: str) -> dict[str, Any] | None:
+            self.transition_reads.append(op_id)
+            return {
+                "op_id": op_id,
+                "udid": udid_a,
+                "did_transition": not already_running,
+                "prior_state": "running" if already_running else "stopped",
+                "already_booted": already_running,
+            }
+
+        def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
+            del dry_run
+            return DriverActionResult(
+                ok=True,
+                action="ensure-device",
+                backend=self.backend,
+                node_id="local-mac-native",
+                device=spec.name,
+                data={"udid": udid_a},
+            )
+
+        def boot_device(
+            self,
+            device_name: str,
+            *,
+            preset: str | None = None,
+            dry_run: bool = False,
+            expected_uuid: str | None = None,
+        ) -> DriverActionResult:
+            del preset, dry_run
+            assert expected_uuid == udid_a
+            # Simulate name reassignment immediately after boot completes.
+            self.name_table["phone"] = udid_b
+            return DriverActionResult(
+                ok=True,
+                action="boot-device",
+                backend=self.backend,
+                node_id="local-mac-native",
+                device=device_name,
+                data={
+                    "boot_op_id": "mac-boot-1",
+                    "udid": udid_a,
+                    "did_transition": not already_running,
+                    "prior_state": "running" if already_running else "stopped",
+                    "already_booted": already_running,
+                },
+            )
+
+        def install_app(
+            self, device_name: str, app_path: Path, *, timeout: float = 120.0
+        ) -> DriverActionResult:
+            del app_path, timeout
+            self.workload_targets.append(("install_app", self._resolve_target(device_name)))
+            return DriverActionResult(
+                ok=True,
+                action="install-app",
+                backend=self.backend,
+                node_id="local-mac-native",
+                device=device_name,
+            )
+
+        def configure_ui(self, device_name: str, **kwargs: Any) -> DriverActionResult:
+            self.workload_targets.append(("configure_ui", self._resolve_target(device_name)))
+            return super().configure_ui(device_name, **kwargs)
+
+        def terminate_app(
+            self, device_name: str, bundle_id: str, *, timeout: float = 30.0
+        ) -> DriverActionResult:
+            del bundle_id, timeout
+            self.workload_targets.append(("terminate_app", self._resolve_target(device_name)))
+            return DriverActionResult(
+                ok=True,
+                action="terminate-app",
+                backend=self.backend,
+                node_id="local-mac-native",
+                device=device_name,
+            )
+
+        def launch_app(
+            self,
+            device_name: str,
+            bundle_id: str,
+            *,
+            args: tuple[str, ...] = (),
+            timeout: float = 60.0,
+        ) -> DriverActionResult:
+            self.workload_targets.append(("launch_app", self._resolve_target(device_name)))
+            return super().launch_app(device_name, bundle_id, args=args, timeout=timeout)
+
+        def screenshot(
+            self, device_name: str, output_path: Path, *, timeout: float = 60.0
+        ) -> DriverActionResult:
+            self.workload_targets.append(("screenshot", self._resolve_target(device_name)))
+            return super().screenshot(device_name, output_path, timeout=timeout)
+
+        def capture_accessibility_tree(
+            self, device_name: str, *, timeout: float = 60.0
+        ) -> DriverActionResult:
+            self.workload_targets.append(("a11y", self._resolve_target(device_name)))
+            return super().capture_accessibility_tree(device_name, timeout=timeout)
+
+        def stop_device(
+            self,
+            device_name: str,
+            *,
+            dry_run: bool = False,
+            by_uuid: bool | None = None,
+            allow_ambiguous_cli: bool = True,
+        ) -> DriverActionResult:
+            del dry_run
+            self.stop_calls.append((device_name, by_uuid, allow_ambiguous_cli))
+            return DriverActionResult(
+                ok=True,
+                action="stop-device",
+                backend=self.backend,
+                node_id="local-mac-native",
+                device=device_name,
+            )
+
+    drv = _MacNameSwapDriver()
+    manifest = drv.probe_capabilities()
+    if via == "sweep":
+        base_dir = tmp_path / "base"
+        a11y_dir = tmp_path / "a11y"
+        plan = SweepPlan(
+            name="r90-mac-uuid",
+            bundle_id="com.ex.app",
+            app_path=app_bundle,
+            devices=("phone",),
+            appearances=("dark",),
+            baselines_dir=base_dir,
+            a11y_baselines_dir=a11y_dir,
+            update_baselines=True,
+            audit_accessibility=True,
+        )
+        report = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)})
+        assert report.ok is True
+        assert report.cells[0].cell.device == "phone"
+        assert (base_dir / f"{report.cells[0].cell.cell_id}.png").is_file()
+        assert (a11y_dir / f"{report.cells[0].cell.cell_id}.a11y.json").is_file()
+        expected_ops = {
+            "install_app",
+            "configure_ui",
+            "terminate_app",
+            "launch_app",
+            "screenshot",
+            "a11y",
+        }
+        assert {op for op, _ in drv.workload_targets} == expected_ops
+    else:
+        store = ArtifactStore(paths)
+        art = store.put(app_bundle)
+        run = verify_mod._run_verify_on_node(
+            drv,
+            manifest,
+            plan=verify_mod.VerifyPlan("phone", "com.ex.app"),
+            store=store,
+            resolved_artifact_id=art.artifact_id,
+            run_id="r90-mac-uuid",
+        )
+        assert run.ok is True
+        assert run.device_name == "phone"
+        assert {op for op, _ in drv.workload_targets} == {
+            "install_app",
+            "launch_app",
+            "screenshot",
+        }
+
+    # Every workload step resolved to A, never reassigned B, with at most one ledger read.
+    assert all(target == udid_a for _, target in drv.workload_targets)
+    assert len(drv.transition_reads) <= 1
+    assert drv.stop_calls == ([] if already_running else [(udid_a, True, False)])

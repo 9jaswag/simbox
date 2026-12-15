@@ -29,9 +29,18 @@ MAX_JSON_DEPTH = 32
 MAX_POSIX_MODE = 0o177777
 
 _FABRIC_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_TART_OCI_REF_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]{1,5})?(?:/[A-Za-z0-9._-]+)+(?::[A-Za-z0-9._-]+)?(?:@sha256:[0-9a-f]{64})?\Z",
+    re.ASCII,
+)
 _FABRIC_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=/-]{0,127}\Z")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}\Z")
+_UUID_RE = re.compile(
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
+    re.ASCII,
+)
+_ANDROID_TRANSIENT_SERIAL_RE = re.compile(r"^emulator-[0-9]+\Z", re.ASCII | re.IGNORECASE)
 
 VALID_ARTIFACT_KINDS: frozenset[str] = frozenset(
     {
@@ -170,6 +179,33 @@ def validate_fabric_slug(value: object, field_name: str) -> str:
             f"and contain only ASCII letters, digits, '.', '_', '-'"
         )
     return value
+
+
+def is_uuid_identifier(value: str) -> bool:
+    """Return True if ``value`` is a canonical 36-character ASCII UUID string."""
+    return isinstance(value, str) and _UUID_RE.match(value) is not None
+
+
+def is_android_transient_serial(value: str) -> bool:
+    """Return True if ``value`` is an Android emulator port serial (``emulator-<digits>``)."""
+    return isinstance(value, str) and _ANDROID_TRANSIENT_SERIAL_RE.match(value) is not None
+
+
+def is_case_insensitive_simlock_key(resource: str) -> bool:
+    """Return True for bare simlock keys that fold case (UUIDs and Android port serials)."""
+    return is_uuid_identifier(resource) or is_android_transient_serial(resource)
+
+
+def canonical_simlock_resource_key(resource: str) -> str:
+    """Return the canonical bare built-in simlock key for ``resource``.
+
+    UUIDs and Android ``emulator-<digits>`` serials fold to lowercase so alternate spellings
+    (e.g. ``emulator-5556`` vs ``EMULATOR-5556`` or mixed-case UUIDs) share one canonical
+    storage key. Ordinary slugs (``Pixel9`` vs ``pixel9``) stay exact case-sensitive.
+    """
+    if is_case_insensitive_simlock_key(resource):
+        return resource.lower()
+    return resource
 
 
 def _has_disallowed_multiline_control_chars(value: str) -> bool:
@@ -526,6 +562,39 @@ def _validate_unique_names(names: tuple[str, ...], field_name: str) -> None:
         seen.add(name)
 
 
+def validate_tart_oci_ref(value: object, field_name: str = "preset") -> str:
+    """Validate a Tart OCI image reference (e.g. ``ghcr.io/cirruslabs/macos-tahoe-base:latest``)."""
+    if not isinstance(value, str):
+        raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
+    if not value or len(value) > 256:
+        raise FabricError(f"{field_name} OCI reference length must be between 1 and 256 chars")
+    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+        raise FabricError(f"{field_name} must not contain control or surrogate characters")
+    if value.startswith("-") or ".." in value or "//" in value or "\\" in value or "://" in value:
+        raise FabricError(f"Invalid {field_name} OCI reference: {value!r}")
+    if not _TART_OCI_REF_RE.match(value):
+        raise FabricError(
+            f"Invalid {field_name} Tart OCI reference: {value!r}",
+            hint=(
+                "Use a valid OCI image reference such as "
+                "'ghcr.io/cirruslabs/macos-tahoe-base:latest'."
+            ),
+        )
+    return value
+
+
+def _validate_device_preset(
+    value: object,
+    field_name: str,
+    *,
+    backend: BackendKind | None,
+) -> str:
+    """Validate ``DeviceSpec.preset`` (allowing OCI refs strictly for ``mac-tart-vm``)."""
+    if backend is BackendKind.MAC_TART_VM and isinstance(value, str) and "/" in value:
+        return validate_tart_oci_ref(value, field_name)
+    return _validate_safe_token(value, field_name, max_len=128)
+
+
 @dataclass(frozen=True)
 class DeviceSpec:
     """Declarative specification for a target simulator, VM, or physical device."""
@@ -545,11 +614,11 @@ class DeviceSpec:
     def __post_init__(self) -> None:
         validate_fabric_slug(self.name, "DeviceSpec.name")
         validate_fabric_slug(self.platform, "DeviceSpec.platform")
-        _validate_safe_token(self.preset, "DeviceSpec.preset", max_len=128)
-        if self.runtime is not None:
-            _validate_safe_token(self.runtime, "DeviceSpec.runtime", max_len=128)
         if self.backend is not None:
             _require_enum(BackendKind, self.backend, "DeviceSpec.backend")
+        _validate_device_preset(self.preset, "DeviceSpec.preset", backend=self.backend)
+        if self.runtime is not None:
+            _validate_safe_token(self.runtime, "DeviceSpec.runtime", max_len=128)
         if self.paired_with is not None:
             validate_fabric_slug(self.paired_with, "DeviceSpec.paired_with")
             if self.paired_with == self.name:
@@ -583,6 +652,7 @@ class DeviceSpec:
     def from_dict(cls, data: Mapping[str, Any]) -> DeviceSpec:
         mapping = _require_mapping(data, "DeviceSpec")
         raw_env = mapping.get("env", ())
+        backend = _parse_optional_enum(BackendKind, mapping.get("backend"), "DeviceSpec.backend")
         return cls(
             name=validate_fabric_slug(
                 _require_field(mapping, "name", "DeviceSpec"), "DeviceSpec.name"
@@ -590,15 +660,17 @@ class DeviceSpec:
             platform=validate_fabric_slug(
                 _require_field(mapping, "platform", "DeviceSpec"), "DeviceSpec.platform"
             ),
-            preset=_validate_safe_token(
-                _require_field(mapping, "preset", "DeviceSpec"), "DeviceSpec.preset"
+            preset=_validate_device_preset(
+                _require_field(mapping, "preset", "DeviceSpec"),
+                "DeviceSpec.preset",
+                backend=backend,
             ),
             runtime=(
                 None
                 if mapping.get("runtime") is None
                 else _validate_safe_token(mapping.get("runtime"), "DeviceSpec.runtime")
             ),
-            backend=_parse_optional_enum(BackendKind, mapping.get("backend"), "DeviceSpec.backend"),
+            backend=backend,
             paired_with=(
                 None
                 if mapping.get("paired_with") is None
@@ -1522,6 +1594,8 @@ class RouteRequirements:
     preferred_backends: tuple[BackendKind, ...] = ()
     required_labels: tuple[str, ...] = ()
     exclude_nodes: tuple[str, ...] = ()
+    required_backends: tuple[BackendKind, ...] = ()
+    source_preset: str | None = None
 
     def __post_init__(self) -> None:
         _require_enum(StepKind, self.step, "RouteRequirements.step")
@@ -1536,6 +1610,10 @@ class RouteRequirements:
             _require_tuple(self.preferred_backends, "RouteRequirements.preferred_backends")
         ):
             _require_enum(BackendKind, backend, f"RouteRequirements.preferred_backends[{idx}]")
+        for idx, backend in enumerate(
+            _require_tuple(self.required_backends, "RouteRequirements.required_backends")
+        ):
+            _require_enum(BackendKind, backend, f"RouteRequirements.required_backends[{idx}]")
         for idx, label in enumerate(
             _require_tuple(self.required_labels, "RouteRequirements.required_labels")
         ):
@@ -1544,22 +1622,44 @@ class RouteRequirements:
             _require_tuple(self.exclude_nodes, "RouteRequirements.exclude_nodes")
         ):
             validate_fabric_slug(node_id, f"RouteRequirements.exclude_nodes[{idx}]")
+        if self.source_preset is not None:
+            if isinstance(self.source_preset, str) and "/" in self.source_preset:
+                validate_tart_oci_ref(self.source_preset, "RouteRequirements.source_preset")
+            else:
+                _validate_safe_token(
+                    self.source_preset, "RouteRequirements.source_preset", max_len=128
+                )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "step": self.step.value,
             "platform": self.platform,
             "runtime": self.runtime,
             "required_arch": self.required_arch,
             "require_gpu": self.require_gpu,
             "preferred_backends": [b.value for b in self.preferred_backends],
+            "required_backends": [b.value for b in self.required_backends],
             "required_labels": list(self.required_labels),
             "exclude_nodes": list(self.exclude_nodes),
         }
+        if self.source_preset is not None:
+            payload["source_preset"] = self.source_preset
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RouteRequirements:
         mapping = _require_mapping(data, "RouteRequirements")
+        raw_source_preset = mapping.get("source_preset")
+        if raw_source_preset is None:
+            clean_source_preset: str | None = None
+        elif isinstance(raw_source_preset, str) and "/" in raw_source_preset:
+            clean_source_preset = validate_tart_oci_ref(
+                raw_source_preset, "RouteRequirements.source_preset"
+            )
+        else:
+            clean_source_preset = _validate_safe_token(
+                raw_source_preset, "RouteRequirements.source_preset", max_len=128
+            )
         return cls(
             step=_parse_enum(
                 StepKind,
@@ -1591,6 +1691,11 @@ class RouteRequirements:
                 "RouteRequirements.preferred_backends",
                 lambda v, name: _parse_enum(BackendKind, v, name),
             ),
+            required_backends=_parse_validated_tuple(
+                mapping.get("required_backends", ()),
+                "RouteRequirements.required_backends",
+                lambda v, name: _parse_enum(BackendKind, v, name),
+            ),
             required_labels=_parse_validated_tuple(
                 mapping.get("required_labels", ()),
                 "RouteRequirements.required_labels",
@@ -1601,6 +1706,7 @@ class RouteRequirements:
                 "RouteRequirements.exclude_nodes",
                 validate_fabric_slug,
             ),
+            source_preset=clean_source_preset,
         )
 
 
@@ -2170,7 +2276,12 @@ __all__ = [
     "TopologyApplyResult",
     "TopologyPlan",
     "WorkflowStepSpec",
+    "canonical_simlock_resource_key",
+    "is_android_transient_serial",
     "is_apple_hardware_provenance",
+    "is_case_insensitive_simlock_key",
+    "is_uuid_identifier",
     "validate_bundle_identifier",
     "validate_fabric_slug",
+    "validate_tart_oci_ref",
 ]
