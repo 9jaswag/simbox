@@ -19,9 +19,11 @@ from simbox.fabric.darwin_host import (
     probe_darwin_memory_gb,
 )
 from simbox.fabric.drivers import (
+    AndroidDriver,
     LinuxKvmVmDriver,
     LinuxX86SimDriver,
     MacNativeDriver,
+    PhysicalIosDriver,
     RemoteMeshClient,
     RemoteMeshDriver,
     build_default_registry,
@@ -223,6 +225,7 @@ __all__ = [
     "A11yViolation",
     "AgentDeviceBinding",
     "AgentDeviceExecResult",
+    "AndroidDriver",
     "AppTerminateCapableDriver",
     "ArtifactEntry",
     "ArtifactManifest",
@@ -254,6 +257,7 @@ __all__ = [
     "NodeSpec",
     "NodeStatus",
     "NodeVerifyRun",
+    "PhysicalIosDriver",
     "PolicyConfig",
     "PolicyRouter",
     "PolicyRule",
