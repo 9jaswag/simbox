@@ -45,6 +45,8 @@ coderabbit review --agent --gate major --uncommitted --include-untracked
 
 GitHub Actions still runs Python 3.12 through 3.14, packaging (`wheel-smoke`), shell checks, and `cloud-compatibility` on every PR.
 
+The quick preset runs fabric interop and warm-pool tests. If automatic review skips a stacked base branch, request one incremental review after pushing the batch.
+
 ## Cloud compatibility
 
 Every PR to `main` must pass `cloud-compatibility`. It checks the deployment templates and runs both images without GPU access, KVM or extra Linux capabilities. Browser tests cover login, the restricted console, report export and persistent access after container replacement. No cloud account is needed.

@@ -3524,6 +3524,119 @@ class TestLinuxX86SimDriver:
         assert res_boot.data["conflict_field"] == "device_name"
         client_only_uuid.create_device.assert_not_called()
 
+    @pytest.mark.parametrize("collision", ["late_collision", "swap_collision"])
+    def test_round65_unattended_rollback_and_cleanup_refuse_ambiguous_x86sim_stop(
+        self, tmp_path: Path, collision: str
+    ) -> None:
+        """CR R65 F3: Unattended automatic rollback/cleanup across topology, sweep, verify, and
+        warm-pool must never dispatch through the ambiguous x86sim CLI selector, ensuring late
+        or swap UUID-name collisions cannot reach simulator B; explicit operator stop and
+        identity-exclusive client stop primitives remain supported."""
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from simbox.fabric import sweep, topology, warm_pool
+        from simbox.fabric.protocol import call_driver_stop_device
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+        dev_a = replace(_make_x86sim_device("phone", state="Running", home=True), id=udid_a)
+        inventory: list[X86SimDevice] = [dev_a]
+        effects: list[str] = []
+
+        def _ambiguous_cli_stop(sel: str) -> str:
+            if collision == "late_collision":
+                inventory[:] = [dev_a, replace(dev_a, id=udid_b, name=udid_a)]
+            else:
+                inventory[:] = [replace(dev_a, id=udid_b, name=udid_a)]
+            chosen = next((d for d in inventory if d.name == sel), None) or next(
+                (d for d in inventory if d.id.lower() == sel.lower()), None
+            )
+            if chosen is not None:
+                effects.append(chosen.id)
+            return "stopped"
+
+        client = MagicMock()
+        client.list_devices.side_effect = lambda: list(inventory)
+        client.stop_device.side_effect = _ambiguous_cli_stop
+        driver = LinuxX86SimDriver(paths=paths, client=client)
+
+        # 1. Topology unattended rollback: refuses dispatch, returns actionable error, B untouched.
+        results: list[DriverActionResult] = []
+        errors: list[str] = []
+        active: dict[Any, Any] = {}
+        topology._rollback_and_persist_apply_state(
+            clean_spec=SimpleNamespace(project_name="example"),  # type: ignore[arg-type]
+            clean_paths=paths,
+            bound_local_drivers={(driver._node_id, driver.backend): (driver, None)},
+            rollback_on_error=True,
+            record_provenance=False,
+            rollback_targets=[("phone", udid_a, driver.backend, driver._node_id)],
+            rollback=topology._ApplyRollback(),
+            active_devices_state=active,
+            prior_owned_devices={},
+            prior_owned_initial_keys=set(),
+            existing_projects={},
+            executed_routes_by_device={},
+            appended_provenance_devices=set(),
+            results=results,
+            errors=errors,
+            state_loaded=False,
+            state_publication_attempted=False,
+            record_errors=True,
+        )
+        assert effects == []
+        assert client.stop_device.call_count == 0
+        assert len(results) == 1 and results[0].ok is False
+        assert results[0].data["ambiguous_cli_selector"] is True
+        assert results[0].data["manual_recovery_required"] is True
+        assert results[0].data["dispatched"] is False
+
+        # 2. Sweep unattended cleanup: refuses dispatch, records actionable warning, B untouched.
+        sweep_warnings = sweep._cleanup_booted_devices(
+            {(driver._node_id, "phone"): (driver, udid_a)}
+        )
+        assert sweep_warnings and "Refusing unattended automatic stop" in sweep_warnings[0]
+        assert effects == [] and client.stop_device.call_count == 0
+
+        # 3. Verify unattended cleanup call via shared helper: refuses dispatch, B untouched.
+        verify_res = call_driver_stop_device(driver, "phone", allow_ambiguous_cli=False)
+        assert verify_res.ok is False and verify_res.data["ambiguous_cli_selector"] is True
+        assert effects == [] and client.stop_device.call_count == 0
+
+        # 4. Warm-pool unattended stop cooling fallback: refuses dispatch, B untouched.
+        cool_ok, _st, _tr, cool_detail, _warns, cool_data = warm_pool._execute_backend_cool(
+            paths,
+            backend=BackendKind.LINUX_X86SIM,
+            device_name=udid_a,
+            driver=driver,
+            op_kind="stop",
+            previous_state="warm",
+        )
+        assert cool_ok is False and cool_data["ambiguous_cli_selector"] is True
+        assert "Refusing unattended automatic stop" in cool_detail
+        assert effects == [] and client.stop_device.call_count == 0
+
+        # 5. When a client provides an identity-exclusive UUID stop primitive, unattended rollback
+        # dispatches exclusively by UUID and reaches A (never B):
+        excl_calls: list[str] = []
+        client.supports_exclusive_uuid_stop = True
+        client.stop_device_by_uuid = MagicMock(
+            side_effect=lambda uid: excl_calls.append(uid) or "stopped"
+        )
+        excl_res = driver.stop_device(udid_a, by_uuid=True, allow_ambiguous_cli=False)
+        assert excl_res.ok is True and excl_calls == [udid_a]
+        assert client.stop_device.call_count == 0
+
+        # 6. Already-stopped device returns already_stopped cleanly without dispatch:
+        inventory[:] = [replace(dev_a, state="Stopped", home=False)]
+        client.supports_exclusive_uuid_stop = False
+        stopped_res = driver.stop_device(udid_a, by_uuid=True, allow_ambiguous_cli=False)
+        assert stopped_res.ok is True
+        assert stopped_res.data["lifecycle_transition"] == "already_stopped"
+        assert client.stop_device.call_count == 0
+
     @pytest.mark.parametrize("exclusive", [False, True])
     @pytest.mark.parametrize(
         "mode", ["stable", "lost", "settling", "concurrent", "renamed", "stopped"]
@@ -4402,6 +4515,278 @@ class TestLinuxX86SimDriver:
             assert down.ok, down.errors
             client.stop_device_by_uuid.assert_called_once_with(udid_a)
             client.stop_device.assert_not_called()
+
+    @pytest.mark.parametrize("outcome", ["steady", "swap", "lost_name", "sim_env_replaced"])
+    @pytest.mark.parametrize("via", ["direct", "pool"])
+    def test_round67_x86sim_folder_ids_bind_start_and_wait_to_validated_device_path(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        outcome: str,
+        via: str,
+    ) -> None:
+        """F1 production schema-1 folder IDs: resolve SIMULATOR_UDID from sim.env, bind start
+        and wait to the same validated device path, prevent display-name swaps from starting B,
+        and reject replacement, lost name bindings, and delete/recreate UDID changes before grant.
+        Paths alone are never treated as UUID exclusivity for post-thaw fallback."""
+        from dataclasses import replace
+
+        from simbox.core.fs import atomic_write_json
+        from simbox.fabric.warm_pool import (
+            WarmPoolSlot,
+            WarmPoolSnapshot,
+            acquire_warm_slot,
+            canonical_slot_id,
+            get_warm_pool_status,
+            warm_pool_state_path,
+        )
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+        alpha_dir = tmp_path / "device-a64-alpha"
+        beta_dir = tmp_path / "device-a64-beta"
+        for dev_dir, uid in ((alpha_dir, udid_a), (beta_dir, udid_b)):
+            dev_dir.mkdir()
+            (dev_dir / "data").mkdir()
+            (dev_dir / "sim.env").write_text(f"SIMULATOR_UDID={uid}\n", encoding="utf-8")
+
+        alpha = replace(
+            _make_x86sim_device("phone", state="off", home=False),
+            id=alpha_dir.name,
+            path=str(alpha_dir),
+        )
+        beta = replace(
+            _make_x86sim_device("tablet", state="off", home=False),
+            id=beta_dir.name,
+            path=str(beta_dir),
+        )
+        current: list[X86SimDevice] = [alpha, beta]
+        client = NativeSimulatorClient(paths=paths)
+        seen_args: list[list[str]] = []
+        started_ids: list[str] = []
+
+        def _fake_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            seen_args.append(list(args))
+            if args[0] == "start":
+                if outcome == "swap":
+                    current[:] = [replace(alpha, name="tablet"), replace(beta, name="phone")]
+                elif outcome == "lost_name":
+                    current[:] = [replace(alpha, name="tablet"), beta]
+                elif outcome == "sim_env_replaced":
+                    (alpha_dir / "sim.env").write_text(
+                        f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+                    )
+                key = args[1]
+                target = next(x for x in current if key in (x.name, x.path, x.id))
+                started_ids.append(target.id)
+                current[:] = [
+                    replace(x, state="running", home=True) if x.id == target.id else x
+                    for x in current
+                ]
+            elif args[2:4] == ["wait", "home"]:
+                pass
+            else:
+                raise AssertionError(f"Unexpected x86sim args: {args}")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        monkeypatch.setattr(client, "_run", _fake_run)
+        monkeypatch.setattr(client, "list_devices", lambda **_kw: list(current))
+        monkeypatch.setattr("simbox.fabric.drivers.linux_x86sim.has_usable_fuse", lambda: True)
+
+        driver = LinuxX86SimDriver(paths=paths, client=client)
+        # Driver list_devices enriches schema-1 folder entries with SIMULATOR_UDID from sim.env.
+        listed = driver.list_devices()
+        assert listed[0]["id"] == "device-a64-alpha"
+        assert listed[0]["udid"] == udid_a
+        assert listed[1]["udid"] == udid_b
+
+        slot = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, "phone"),
+            device_name="phone",
+            backend=BackendKind.LINUX_X86SIM,
+            state="cold",
+            aliases=("phone", udid_a),
+            updated_at="2026-12-14T00:00:00Z",
+        )
+        state_file = warm_pool_state_path(paths)
+        state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_json(state_file, WarmPoolSnapshot(slots=(slot,)).to_dict(), mode=0o600)
+
+        res = (
+            acquire_warm_slot(
+                paths,
+                backend=BackendKind.LINUX_X86SIM,
+                device_name="phone",
+                driver=driver,
+                owner="bob",
+                auto_warm=True,
+            )
+            if via == "pool"
+            else driver.boot_device("phone")
+        )
+        persisted = get_warm_pool_status(paths).slots[0]
+
+        # Both start and wait MUST bind to the exact same validated device path (never bare name).
+        assert seen_args[0][:2] == ["start", str(alpha_dir)]
+        assert seen_args[1][:4] == ["--phone", str(alpha_dir), "wait", "home"]
+        assert beta_dir.name not in started_ids
+        if outcome == "steady":
+            assert res.ok is True
+            assert started_ids == [alpha_dir.name]
+            if via == "pool":
+                assert persisted.lease_owner == "bob"
+        else:
+            assert res.ok is False
+            assert persisted.lease_owner is None
+
+        # Post-thaw zero-resume fallback STILL refuses without exclusive UUID start even when
+        # a validated device path exists (paths alone do not protect delete/recreate).
+        if outcome == "steady" and via == "direct":
+            paths_fb = _make_paths(tmp_path / "fb")
+            paths_fb.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            current[:] = [alpha, beta]
+            seen_args.clear()
+            started_ids.clear()
+            turbo = NativeTurboClient(paths=paths_fb, list_devices_fn=client.list_devices)
+            rec = FrozenDeviceRecord(
+                device="phone",
+                method="sigstop",
+                frozen_at="2026-12-14T00:00:00Z",
+                pids=((42424, 98765),),
+                device_uuid=udid_a,
+            )
+            (paths_fb.native_freeze_dir / "phone.json").write_text(
+                json.dumps(rec.to_dict()), encoding="utf-8"
+            )
+            monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", lambda *_a, **_kw: None)
+            fb_driver = LinuxX86SimDriver(paths=paths_fb, client=client, turbo_client=turbo)
+            fb_res = fb_driver.boot_device("phone")
+            assert fb_res.ok is False
+            assert fb_res.data.get("ambiguous_cli_selector") is True
+            assert seen_args == []
+            assert started_ids == []
+
+    @pytest.mark.parametrize(
+        "outcome", ["steady", "swap", "lost_name", "unverified_path", "corrupt_sim_env"]
+    )
+    @pytest.mark.parametrize("via", ["direct", "pool"])
+    def test_round67_x86sim_created_device_binds_folder_path_and_uuid_before_start(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        outcome: str,
+        via: str,
+    ) -> None:
+        """F1 creation path: bind newly created x86sim folder path and SIMULATOR_UDID from
+        create_device() before dispatching start/wait, prevent swaps from starting B, and
+        fail closed on unverified created folders or corrupt sim.env."""
+        from dataclasses import replace
+
+        from simbox.fabric.warm_pool import acquire_warm_slot, get_warm_pool_status
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+
+        def _make_folder(uid: str | None, dev_name: str, slug: str) -> X86SimDevice:
+            folder = tmp_path / f"device-a64-{slug}"
+            folder.mkdir()
+            (folder / "data").mkdir()
+            if uid is not None:
+                (folder / "sim.env").write_text(f"SIMULATOR_UDID={uid}\n", encoding="utf-8")
+            elif outcome == "corrupt_sim_env":
+                (folder / "sim.env").write_text("SIMULATOR_UDID=not-a-uuid\n", encoding="utf-8")
+            return replace(
+                _make_x86sim_device(dev_name, state="off", home=False),
+                id=folder.name,
+                path=str(folder),
+            )
+
+        beta = _make_folder(udid_b, "tablet", "beta")
+        current: list[X86SimDevice] = [beta]
+        client = NativeSimulatorClient(paths=paths)
+        seen_args: list[list[str]] = []
+        started_ids: list[str] = []
+
+        def _fake_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            seen_args.append(list(args))
+            out = ""
+            if args[:2] == ["device", "create"]:
+                if outcome == "unverified_path":
+                    out = "\n"
+                else:
+                    alpha_uid = None if outcome == "corrupt_sim_env" else udid_a
+                    alpha = _make_folder(alpha_uid, "phone", "alpha")
+                    current.insert(0, alpha)
+                    out = f"{alpha.path}\n"
+            elif args[0] == "start":
+                if outcome == "swap":
+                    current[:] = [replace(current[0], name="tablet"), replace(beta, name="phone")]
+                elif outcome == "lost_name":
+                    current[:] = [replace(current[0], name="tablet"), beta]
+                target = next(x for x in current if args[1] in (x.name, x.path, x.id))
+                started_ids.append(target.id)
+                current[:] = [
+                    replace(x, state="running", home=True) if x.id == target.id else x
+                    for x in current
+                ]
+            elif args[2:4] == ["wait", "home"]:
+                pass
+            else:
+                raise AssertionError(f"Unexpected args: {args}")
+            return subprocess.CompletedProcess(args, 0, out, "")
+
+        monkeypatch.setattr(client, "_run", _fake_run)
+        monkeypatch.setattr(client, "list_devices", lambda **_kw: list(current))
+        monkeypatch.setattr("simbox.fabric.drivers.linux_x86sim.has_usable_fuse", lambda: True)
+        driver = LinuxX86SimDriver(paths=paths, client=client)
+
+        res = (
+            acquire_warm_slot(
+                paths,
+                backend=BackendKind.LINUX_X86SIM,
+                device_name="phone",
+                preset="iphone18-pro",
+                driver=driver,
+                owner="bob",
+                auto_warm=True,
+            )
+            if via == "pool"
+            else driver.boot_device("phone", preset="iphone18-pro")
+        )
+        rows = get_warm_pool_status(paths).slots
+        assert beta.id not in started_ids
+        if outcome == "steady":
+            assert res.ok is True
+            assert started_ids == ["device-a64-alpha"]
+            assert seen_args[1][:2] == ["start", str(tmp_path / "device-a64-alpha")]
+            assert seen_args[2][:4] == [
+                "--phone",
+                str(tmp_path / "device-a64-alpha"),
+                "wait",
+                "home",
+            ]
+            if via == "pool":
+                assert any(s.lease_owner == "bob" for s in rows)
+        elif outcome in {"unverified_path", "corrupt_sim_env"}:
+            assert res.ok is False
+            assert started_ids == []
+            assert not any(s.lease_owner for s in rows)
+            assert driver.last_boot_transition is not None
+            assert driver.last_boot_transition.get("rollback_unauthorized") is True
+            assert driver.last_boot_transition["did_transition"] is False
+        else:
+            assert res.ok is False
+            assert not any(s.lease_owner for s in rows)
+            assert seen_args[1][:2] == ["start", str(tmp_path / "device-a64-alpha")]
+            assert seen_args[2][:4] == [
+                "--phone",
+                str(tmp_path / "device-a64-alpha"),
+                "wait",
+                "home",
+            ]
 
 
 # ---------------------------------------------------------------------------
