@@ -18,6 +18,7 @@ RUN test "${TARGETARCH:-$(dpkg --print-architecture)}" = "$(dpkg --print-archite
         ca-certificates \
         curl \
         git \
+        iproute2 \
         libfuse2t64 \
         libvulkan1 \
         mesa-vulkan-drivers \
